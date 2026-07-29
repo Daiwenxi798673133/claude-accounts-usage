@@ -99,6 +99,7 @@ const { withAuthLock } = await import(join(SRC, "accounts.ts"))
 const { captureOpenaiSlot, switchToOpenaiAccount } = await import(join(SRC, "openai-slot.ts"))
 
 const reset = (nextMode) => { fetches = 0; openaiPosts = 0; postedRefresh = []; mode = nextMode ?? "ok"; slowMs = 0; steal = undefined }
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 // Always "a session is running", so keepActiveFresh never self-refreshes an anthropic chain and the
 // openai counters below can never be polluted by the anthropic path.
 const tick = () => keeperTick(() => true)
@@ -410,7 +411,7 @@ if (FLAG) {
       stampFresh: Date.now() - stamp < QUARANTINE_MS,
       openaiPosts, posted: [...postedRefresh],
       uRefresh: rec("openai:acct-U").refresh,
-      openaiActiveId: readAccounts().openaiActiveId,
+      openaiActiveId: readAccounts().openaiActiveId ?? "<cleared>",
       authUnchanged: authText() === authBefore,
     }
   }
@@ -418,6 +419,41 @@ if (FLAG) {
   results.unusable_missing = await unusableCase(() => dropAuth())
   results.unusable_no_entry = await unusableCase(() => writeAuthRaw({ anthropic: { type: "oauth", access: "a", refresh: "r", expires: future() } }))
   results.unusable_unattributable = await unusableCase(() => writeAuthRaw({ openai: { type: "oauth", access: "x", refresh: "no-acct-id-r", expires: future() } }))
+
+  // ---- the RE-QUARANTINE LOOP must be gone. With the pointer cleared, a parked unusable slot gives
+  // the evicted pool exactly ONE window instead of re-stamping it on every capture forever. Captures
+  // 2 and 3 must leave the stamp byte-identical (the elapsed figure is reported so that equality is
+  // meaningful rather than two reads landing in the same millisecond), and once that single window has
+  // elapsed the account must actually become refreshable again.
+  reset()
+  writeAccounts({ version: 1, openaiActiveId: "openai:acct-V", accounts: [oaRec("acct-V", "oa-V-r", { lastActiveAt: OLD_STAMP })] })
+  writeAuthRaw({ openai: { type: "api", key: "sk-user-pasted-key" } })
+  {
+    const started = Date.now()
+    await captureOpenaiSlot()
+    const stamp1 = rec("openai:acct-V").lastActiveAt
+    const pointerAfterFirst = readAccounts().openaiActiveId ?? "<cleared>"
+    await sleep(12)
+    await captureOpenaiSlot()
+    const stamp2 = rec("openai:acct-V").lastActiveAt
+    await sleep(12)
+    await captureOpenaiSlot()
+    const stamp3 = rec("openai:acct-V").lastActiveAt
+    const elapsedMs = Date.now() - started
+    // One window elapses: backdate the single stamp on disk, exactly as real time passing would.
+    const accs = readAccounts()
+    accs.accounts.find((item) => item.id === "openai:acct-V").lastActiveAt = Date.now() - QUARANTINE_MS - 60000
+    writeAccounts(accs)
+    await tick()
+    results.no_requarantine_loop = {
+      pointerAfterFirst,
+      firstStampFresh: Date.now() - stamp1 < QUARANTINE_MS,
+      stampStable: stamp2 === stamp1 && stamp3 === stamp1,
+      elapsedMs,
+      openaiPosts, posted: [...postedRefresh],
+      vRefresh: rec("openai:acct-V").refresh,
+    }
+  }
 
   // ---- ...and the eviction stamp must NOT fire when there was no eviction: an occupant that IS
   // already what openaiActiveId names gets stamped as the OCCUPANT (absorbOpenaiSlot's existing
@@ -512,6 +548,15 @@ type OnResults = OffResults & {
   unusable_no_entry: Unusable
   unusable_unattributable: Unusable
   constants: { quarantine: number; tick: number; threshold: number }
+  no_requarantine_loop: {
+    pointerAfterFirst: string
+    firstStampFresh: boolean
+    stampStable: boolean
+    elapsedMs: number
+    openaiPosts: number
+    posted: string[]
+    vRefresh: string
+  }
 }
 
 type Unusable = {
@@ -747,11 +792,26 @@ test("KA23:槽位变成 api key / 文件缺失 / 无 openai 条目 / 无法归�
     expect(row.posted).toEqual([])
     expect(row.openaiPosts).toBe(0)
     expect(row.uRefresh).toBe("oa-U-r")
-    // Nothing attributable to adopt ⇒ bookkeeping is left as-is rather than cleared, which is what
-    // keeps the pool quarantined for as long as the slot stays unusable.
-    expect(row.openaiActiveId).toBe("openai:acct-U")
+    // INV-O3: no attributable occupant means NO ChatGPT account is active, so the pointer that will
+    // mark a row "使用中" must be cleared rather than left asserting a falsehood. This assertion is
+    // the inversion of the previous round's "left as-is".
+    expect(row.openaiActiveId).toBe("<cleared>")
     expect(row.authUnchanged).toBe(true)
   }
+})
+
+// The loop the pointer-clear removes. Its absence is a real behavioural claim, not a tidy-up: while
+// the slot stayed unusable the old shape re-stamped the whole pool on every single capture, so no
+// ChatGPT chain was ever kept warm again.
+test("KA25:活跃指针被清空后,重复归档不再反复盖章 —— 不可用槽位只给一轮隔离,窗口过去后账号重新可刷", () => {
+  expect(r.no_requarantine_loop.pointerAfterFirst).toBe("<cleared>")
+  expect(r.no_requarantine_loop.firstStampFresh).toBe(true)
+  expect(r.no_requarantine_loop.stampStable).toBe(true)
+  // Equality above is only meaningful if measurable time passed between the three captures.
+  expect(r.no_requarantine_loop.elapsedMs).toBeGreaterThan(15)
+  expect(r.no_requarantine_loop.posted).toEqual(["oa-V-r"])
+  expect(r.no_requarantine_loop.openaiPosts).toBe(1)
+  expect(r.no_requarantine_loop.vRefresh).toBe("ka-r2")
 })
 
 // The coupling that used to be written down nowhere, now enforced. The lower bound is what stops a

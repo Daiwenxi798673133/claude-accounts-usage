@@ -114,6 +114,15 @@ function refuse(account: StoredAccount, slot: OpenaiOauth | undefined, now: numb
   // the replay we must never perform. lastActiveAt is stamped by absorbOpenaiSlot and is
   // PERSISTED, so "switch, quit immediately, relaunch" cannot reset it. No stamp at all ⇒ this
   // record has never been seen in the slot ⇒ not quarantined.
+  //
+  // WALL-CLOCK DEPENDENCE, accepted and undefendable with a persisted timestamp: this is INV-O1's
+  // only time-based conjunct. A BACKWARD clock jump is safe (the delta reads negative, i.e. still
+  // quarantined). A FORWARD jump larger than the window ages every stamp out at once and voids the
+  // quarantine wholesale. The exposure is bounded: the CURRENT slot occupant is unaffected because
+  // its protection is the accountId / refresh comparison above, which has no clock in it — so only
+  // evicted and middle occupants are exposed, and any scenario able to move the clock that far
+  // (long sleep, VM resume, NTP step) has almost certainly already killed those accounts' in-flight
+  // codex requests along with their sockets.
   if (now - (account.lastActiveAt ?? 0) <= OPENAI_QUARANTINE_MS) return "quarantine"
   if (account.needsReauth) return "needs-reauth"
   if (!isStale(account)) return "not-stale"

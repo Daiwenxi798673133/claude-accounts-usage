@@ -149,13 +149,34 @@ async function captureInLock(): Promise<StoredAccount | undefined> {
   }
 
   if (!record) {
-    // openaiActiveId is deliberately LEFT ALONE rather than cleared: while the slot stays unusable
-    // every capture re-quarantines the pool, which starves keepalive instead of risking it. That
-    // starvation is harmless — switchToOpenaiAccount hands an expired token over verbatim by
-    // design, because codex rotates it lazily on its very next request.
-    // A store with no openaiActiveId at all is untouched (evicted is false), so a virgin install
-    // and the anthropic-only fixtures stay byte-stable.
-    if (evicted) await saveAccounts(file)
+    // INV-O3 REQUIRES this clear. The slot is the truth, and an api-key entry, an absent `openai`
+    // entry and an entry we cannot attribute all say the same thing: NO ChatGPT account occupies the
+    // slot, therefore none is active. openaiActiveId is what marks a ChatGPT row "使用中", so leaving
+    // it pointing at a record while the slot holds somebody else's credential is the panel asserting
+    // something false — the same class of bug as the "In Use" ambiguity this whole feature exists to
+    // fix (#47: the panel claimed a Claude account was in use while the conversation was routed to
+    // GPT). Trading that correctness property for a scheduling convenience is not a trade.
+    //
+    // It ALSO happens to end the re-quarantine loop the previous shape had (believedId stayed set, so
+    // every tick re-stamped the whole pool and keepalive never ran). That relief is a CONSEQUENCE, not
+    // the reason — do NOT "optimise" this clear away on the grounds that the loop is gone anyway.
+    //
+    // CONSEQUENCE TO UNDERSTAND BEFORE CHANGING ANY OF THIS: after the clear, believedId and record
+    // are both undefined on the next capture, so `evicted` is false and no further quarantine fires.
+    // The evicted occupant therefore gets exactly ONE window. That is sound for the three knowable
+    // forms — an api key, an absent entry and a genuinely missing file all mean codex holds no OAuth
+    // credential at all, so once the window closes nobody is rotating those chains. It is NOT sound
+    // for a file that is merely UNREADABLE while still containing a live entry, because readJson
+    // flattens "absent" and "unreadable" into the same undefined: we would clear, quarantine once,
+    // and then consider the live occupant refreshable. What keeps that unreachable is that codex
+    // reads the SAME file from the SAME process as the SAME uid — a read failure that blinds us
+    // blinds it too, so it cannot be rotating what it cannot read — plus the next capture (one tick)
+    // re-adopting the occupant well inside the window. If readAuthOpenai ever gains a path that can
+    // fail for us but not for codex, this clear must be split by cause.
+    if (evicted) {
+      setActiveIdOf(file, "openai", undefined)
+      await saveAccounts(file)
+    }
     return undefined
   }
   // INV-O3: the slot is the truth, so bookkeeping follows the occupant here — never the

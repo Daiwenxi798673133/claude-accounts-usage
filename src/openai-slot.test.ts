@@ -40,12 +40,13 @@ const dropAuth = () => { try { unlinkSync(authPath) } catch {} }
 const writeAccounts = (obj) => writeFileSync(accountsPath, JSON.stringify(obj))
 const accountsText = () => readFileSync(accountsPath, "utf8")
 const readAccounts = () => JSON.parse(accountsText())
-// The store WITHOUT any lastActiveAt. captureInLock is no longer a pure no-op on an unusable slot:
-// every such shape means the occupant was evicted, and it now starts the openai pool's quarantine
-// clock (INV-O1) instead of walking past. So "逐字节不变" is replaced by the stronger pair "nothing
-// but the quarantine clock moved" + "the clock really did move", asserted separately below.
-const storeSansStamps = () => JSON.stringify(readAccounts(), (key, value) => (key === "lastActiveAt" ? undefined : value))
+// The stored RECORDS only, stripped of lastActiveAt. An unusable slot is an eviction, so capture is
+// entitled to exactly two mutations there and no others: it starts the openai pool's quarantine clock
+// (INV-O1) and clears openaiActiveId (INV-O3 — no attributable occupant means no account is active).
+// Both have their own assertion fields, so this comparison is what pins "and nothing else moved".
+const storeSansStamps = () => JSON.stringify(readAccounts().accounts, (key, value) => (key === "lastActiveAt" ? undefined : value))
 const stampFresh = (id) => Date.now() - (rec(id, readAccounts().accounts)?.lastActiveAt ?? 0) < 60000
+const activeOpenai = () => readAccounts().openaiActiveId ?? "<cleared>"
 const anth = (access, refresh, expires) => ({ type: "oauth", access, refresh, expires })
 const oa = (access, refresh, expires, accountId) => ({ type: "oauth", access, refresh, expires, accountId })
 const anthRec = (id) => ({ id, label: "Anth-" + id, refresh: id + "-r", access: id + "-a", expires: future() })
@@ -116,7 +117,7 @@ writeAccounts({ version: 1, activeId: "anthA", openaiActiveId: "openai:acct-A", 
   const authBefore = authText()
   const storeBefore = storeSansStamps()
   const out = await attempt(() => switchToOpenaiAccount("openai:acct-B"))
-  results.refuse_api = { ...out, authUnchanged: authText() === authBefore, storeUnchanged: storeSansStamps() === storeBefore, quarantined: stampFresh("openai:acct-B"), openaiActiveId: readAccounts().openaiActiveId }
+  results.refuse_api = { ...out, authUnchanged: authText() === authBefore, storeUnchanged: storeSansStamps() === storeBefore, quarantined: stampFresh("openai:acct-B"), openaiActiveId: activeOpenai() }
 }
 
 writeAuthRaw({ anthropic: anth("anthA-a", "anthA-r", future()), openai: { type: "oauth", access: "x-a", refresh: "unattributable-r", expires: future() } })
@@ -125,7 +126,7 @@ writeAccounts({ version: 1, activeId: "anthA", openaiActiveId: "openai:acct-A", 
   const authBefore = authText()
   const storeBefore = storeSansStamps()
   const out = await attempt(() => switchToOpenaiAccount("openai:acct-B"))
-  results.refuse_noacct = { ...out, authUnchanged: authText() === authBefore, storeUnchanged: storeSansStamps() === storeBefore, quarantined: stampFresh("openai:acct-B"), openaiActiveId: readAccounts().openaiActiveId }
+  results.refuse_noacct = { ...out, authUnchanged: authText() === authBefore, storeUnchanged: storeSansStamps() === storeBefore, quarantined: stampFresh("openai:acct-B"), openaiActiveId: activeOpenai() }
 }
 
 // ---- INV-O3: the slot holds an account that is NOT our openaiActiveId ----
@@ -220,7 +221,7 @@ const noopCase = async (setup) => {
   let threw = false
   let returned = "sentinel"
   try { returned = await captureOpenaiSlot() } catch { threw = true }
-  return { threw, returnedUndefined: returned === undefined, storeUnchanged: storeSansStamps() === storeBefore, quarantined: stampFresh("openai:acct-A") }
+  return { threw, returnedUndefined: returned === undefined, storeUnchanged: storeSansStamps() === storeBefore, quarantined: stampFresh("openai:acct-A"), openaiActiveId: activeOpenai() }
 }
 results.noop_missing = await noopCase(() => dropAuth())
 results.noop_no_entry = await noopCase(() => writeAuthRaw({ anthropic: anth("anthA-a", "anthA-r", future()) }))
@@ -267,7 +268,7 @@ type Midflight = { fetches: number; aRefresh: string; aAccess: string; slotRefre
 type AnthSwitch = { fetches: number; activeId?: string; openaiActiveId?: string; slot: OauthEntry; anthropicRefresh: string }
 type Guards = Attempt & { missingThrew: boolean; missingMsg: string; authUnchanged: boolean; activeId?: string; openaiActiveId?: string }
 type RefuseTarget = Attempt & { noAcctThrew: boolean; noAcctMsg: string; authUnchanged: boolean }
-type NoopCase = { threw: boolean; returnedUndefined: boolean; storeUnchanged: boolean; quarantined: boolean }
+type NoopCase = { threw: boolean; returnedUndefined: boolean; storeUnchanged: boolean; quarantined: boolean; openaiActiveId: string }
 type Results = {
   sw_ok: SwOk
   sw_back: SwBack
@@ -312,21 +313,27 @@ test("S1:切换 OpenAI 账号完整保留 anthropic 条目与 auth.json 里其�
 // the previous occupant was EVICTED, so capture must start its quarantine clock (INV-O1) rather than
 // leave it frozen and refreshable. Everything else about the store — and all of auth.json — is still
 // asserted byte-exact, which is the part that actually protects the user's pasted key.
-test("S2:openai 槽位是 {type:\"api\"} → 拒绝覆盖,auth.json 逐字节不变,账号库除隔离计时外分毫不动", () => {
+// The pointer assertion is INVERTED from "still names acct-A" to "cleared": an api key in the slot
+// means no ChatGPT account occupies it, so INV-O3's truth is that none is active. The property the
+// original assertion was really protecting — a refused switch must never point at its TARGET — is
+// kept explicitly below. auth.json stays byte-exact, which is what guards the user's pasted key.
+test("S2:openai 槽位是 {type:\"api\"} → 拒绝覆盖,auth.json 逐字节不变,账号记录除隔离计时外分毫不动,活跃指针被清空", () => {
   expect(r.refuse_api.threw).toBe(true)
   expect(r.refuse_api.msg).toContain("API key")
   expect(r.refuse_api.authUnchanged).toBe(true)
   expect(r.refuse_api.storeUnchanged).toBe(true)
   expect(r.refuse_api.quarantined).toBe(true)
-  expect(r.refuse_api.openaiActiveId).toBe("openai:acct-A")
+  expect(r.refuse_api.openaiActiveId).toBe("<cleared>")
+  expect(r.refuse_api.openaiActiveId).not.toBe("openai:acct-B")
 })
 
-test("S3:openai 槽位有 refresh 但缺 accountId → 拒绝覆盖(无法归档的链尾不可销毁),同时给被驱逐者起隔离计时", () => {
+test("S3:openai 槽位有 refresh 但缺 accountId → 拒绝覆盖(无法归档的链尾不可销毁),起隔离计时并清空活跃指针", () => {
   expect(r.refuse_noacct.threw).toBe(true)
   expect(r.refuse_noacct.msg).toContain("accountId")
   expect(r.refuse_noacct.authUnchanged).toBe(true)
   expect(r.refuse_noacct.storeUnchanged).toBe(true)
   expect(r.refuse_noacct.quarantined).toBe(true)
+  expect(r.refuse_noacct.openaiActiveId).toBe("<cleared>")
 })
 
 // INV-O2: "already in the store" is not enough — the tip must be the one that was IN THE SLOT,
@@ -425,11 +432,12 @@ test("S12:目标缺 accountId → 拒绝切换(否则会造出此后无法覆盖
 // occupant was evicted, so capture is deliberately no longer a PURE no-op: it stamps the quarantine
 // clock and nothing else. It must still never throw and never adopt (this runs from a background
 // tick), which is what the remaining assertions pin.
-test("S13:归档在 auth.json 缺失 / 无 openai 条目 / API key 条目下都绝不抛错、绝不采纳,只给被驱逐者起隔离计时", () => {
+test("S13:归档在 auth.json 缺失 / 无 openai 条目 / API key 条目下都绝不抛错、绝不采纳,只起隔离计时并清空活跃指针", () => {
   for (const row of [r.noop_missing, r.noop_no_entry, r.noop_api]) {
     expect(row.threw).toBe(false)
     expect(row.returnedUndefined).toBe(true)
     expect(row.storeUnchanged).toBe(true)
     expect(row.quarantined).toBe(true)
+    expect(row.openaiActiveId).toBe("<cleared>")
   }
 })
