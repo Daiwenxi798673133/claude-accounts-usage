@@ -1107,6 +1107,25 @@ test("P3:回归锁 — assistant 为 openai + 裸 429 → 不切号", async () =
 // Guards the running-state bookkeeping against an over-eager fix: the switch gate must
 // tighten to "confirmed anthropic" WITHOUT the INV-1 side dropping unknown sessions,
 // or the active-token self-refresh could fire mid-turn and race ex-machina.
+// A session that already ran a Claude turn keeps that assistant message in history, so a
+// history-wide lookup still reads "anthropic" after the user switches models. The gate must
+// scope to the CURRENT turn — the same turn repromptFailedTurn would act on.
+const claudeTurnThenNewUserTurn = () => [
+  { id: "u1", role: "user", parentID: undefined },
+  { id: "a1", role: "assistant", parentID: "u1", providerID: "anthropic", modelID: "claude-x", agent: "build", error: undefined },
+  { id: "u2", role: "user", parentID: undefined },
+]
+
+test("P5:混合会话 — 上一轮 Claude 已完成,本轮尚无 assistant + 裸 429 → 不切号", async () => {
+  switchCalls.length = 0
+  const { handlers, calls, controller } = setup([], { messages: claudeTurnThenNewUserTurn() })
+  fireError(handlers, {}, "s1", "evt-P5-mixed-429")
+  await flush(() => switchCalls.length > 0)
+  expect(switchCalls.length).toBe(0)
+  expect(calls.promptAsync.length).toBe(0)
+  controller.dispose()
+})
+
 test("P4:INV-1 守卫 — 已知会话转空闲后,provider 未知的新会话转 busy 仍算 running", async () => {
   const { handlers, controller } = setupSessions({
     s1: { assistantSteps: [[{ type: "tool", tool: "read", state: { status: "completed" } }]] },

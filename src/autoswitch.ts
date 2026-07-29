@@ -333,9 +333,11 @@ export function installAutoSwitch(api: TuiPluginApi): AutoSwitchController {
     return undefined
   }
 
-  function sessionProvider(sessionID: string): "anthropic" | "other" | "unknown" {
-    const assistant = lastAssistant(sessionID)
-    if (!assistant) return "unknown"
+  // Turn-scoped on purpose: after a mid-session model switch the previous turn's assistant
+  // still sits in history, so a session-wide lookup would keep reporting the old provider.
+  function currentTurnProvider(sessionID: string): "anthropic" | "other" | "unknown" {
+    const assistant = latestTurn(api.state.session.messages(sessionID))?.failed
+    if (!assistant || assistant.role !== "assistant") return "unknown"
     return assistant.providerID === "anthropic" ? "anthropic" : "other"
   }
 
@@ -346,7 +348,7 @@ export function installAutoSwitch(api: TuiPluginApi): AutoSwitchController {
   // anthropic turn, so it must read as running — otherwise the active-token self-refresh
   // could fire mid-flight and race ex-machina for the one-shot refresh token.
   function mayBeAnthropicSession(sessionID: string): boolean {
-    return sessionProvider(sessionID) !== "other"
+    return currentTurnProvider(sessionID) !== "other"
   }
 
   // Switch side: an unknown provider must NOT switch. Beyond misfiring on another
@@ -354,7 +356,7 @@ export function installAutoSwitch(api: TuiPluginApi): AutoSwitchController {
   // message, so repromptFailedTurn falls through to the manual-resend toast after we have
   // already burned the outgoing account into cooldown.
   function isConfirmedAnthropicSession(sessionID: string): boolean {
-    return sessionProvider(sessionID) === "anthropic"
+    return currentTurnProvider(sessionID) === "anthropic"
   }
 
   function pickNext(file: AccountsFile, tried: Set<string>, activeId?: string): StoredAccount | undefined {
