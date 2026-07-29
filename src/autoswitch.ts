@@ -614,8 +614,17 @@ export function installAutoSwitch(api: TuiPluginApi): AutoSwitchController {
     runningSessions.delete(sessionID)
     const assistant = lastAssistant(sessionID)
     if (assistant && !assistant.error) {
-      const activeId = await readActiveId()
-      if (activeId) clearCooldown(activeId)
+      // Only an ANTHROPIC success tells us anything about the anthropic account in the slot.
+      // Clearing on any successful turn meant a ChatGPT reply lifted a Claude account's
+      // cooldown, putting a still-rate-limited account back into selection to burn a switch.
+      // Read from this very assistant message rather than currentTurnProvider so the verdict
+      // belongs to the message we just confirmed succeeded. Unknown provider ⇒ do NOT clear:
+      // a missed clear self-corrects (the real reset fires, or the next confirmed success
+      // clears it), whereas clearing too early is the harmful direction.
+      if (assistant.providerID === "anthropic") {
+        const activeId = await readActiveId()
+        if (activeId) clearCooldown(activeId)
+      }
       // A successful turn resets the per-session switch state so a later limit can switch again;
       // this relocates the reset the dead session.next.prompted handler used to do.
       attempted.delete(sessionID)
@@ -623,7 +632,10 @@ export function installAutoSwitch(api: TuiPluginApi): AutoSwitchController {
       // User manually resumed this turn → drop it from auto-resume so recovery won't re-continue it.
       stalledSessions.delete(sessionID)
     }
-    if (forceLimitOnce) {
+    // Pinned to anthropic: this hook injects a synthetic limit straight into handleLimit,
+    // bypassing decideLimit and therefore the dark-launch gate too, so an unpinned hook could
+    // put a ChatGPT session into the anthropic switch/stall bookkeeping. Env-gated dev-only.
+    if (forceLimitOnce && isConfirmedProviderSession(sessionID, "anthropic")) {
       forceLimitOnce = false
       log.info("autoswitch:force-limit-injected", { sessionID })
       const error: RetryErrorLike = { statusCode: 429, message: "forced rate limit (test): rate limit reached" }
