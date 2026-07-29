@@ -27,6 +27,14 @@ export type AnthropicOauth = {
   expires?: number
 }
 
+export type OpenaiOauth = {
+  type: "oauth"
+  access?: string
+  refresh?: string
+  expires?: number
+  accountId?: string
+}
+
 export type AuthToken = {
   refresh: string
   access?: string
@@ -136,6 +144,18 @@ export async function readAuthAnthropic(): Promise<AnthropicOauth | undefined> {
   const entry = auth?.["anthropic"]
   if (entry && typeof entry === "object" && (entry as AnthropicOauth).type === "oauth") {
     return entry as AnthropicOauth
+  }
+  return undefined
+}
+
+// READ-ONLY by design: OpenCode's built-in codex plugin owns the `openai` entry and its
+// one-shot refresh token. This plugin must never write or refresh it — doing so would
+// repeat the ex-machina invalid_grant lockout, just for a different provider.
+export async function readAuthOpenai(): Promise<OpenaiOauth | undefined> {
+  const auth = await readJson<Record<string, unknown>>(await resolveAuthJsonPath())
+  const entry = auth?.["openai"]
+  if (entry && typeof entry === "object" && (entry as OpenaiOauth).type === "oauth") {
+    return entry as OpenaiOauth
   }
   return undefined
 }

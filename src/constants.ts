@@ -11,6 +11,11 @@ export const PROFILE_ENDPOINT = "https://api.anthropic.com/api/oauth/profile"
 
 export const OAUTH_BETA = "oauth-2025-04-20"
 
+// ChatGPT subscription quota, same backend the official Codex CLI queries. UNDOCUMENTED
+// and unversioned, so every consumer must degrade gracefully rather than assume a shape.
+// The sibling `/codex/usage` path answers 403 for OAuth subscription tokens — use this one.
+export const OPENAI_USAGE_ENDPOINT = "https://chatgpt.com/backend-api/wham/usage"
+
 // Refresh slightly before real expiry so neither ex-machina nor the usage call
 // receives an already-stale access token.
 export const TOKEN_EXPIRY_BUFFER_MS = 60_000

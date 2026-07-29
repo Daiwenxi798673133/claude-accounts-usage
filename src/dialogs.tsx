@@ -4,12 +4,15 @@ import { useKeyboard } from "@opentui/solid"
 import type { TuiPluginApi } from "@opencode-ai/plugin/tui"
 import type { StoredAccount } from "./accounts.ts"
 import { NEEDS_REAUTH_ERROR, type AccountUsage, type UsageResponse, type UsageWindow } from "./usage.ts"
+import type { OpenaiUsage } from "./openai-usage.ts"
+import { currentConversation } from "./current-conversation.ts"
 
 export type UsageState = {
   loading: boolean
   results: AccountUsage[]
   updatedAt?: number
   error?: string
+  openai?: OpenaiUsage
 }
 
 function bar(util: number, width = 18): string {
@@ -42,6 +45,8 @@ function resetIn(iso: string): string {
 function clockTime(ts: number): string {
   return new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
 }
+
+
 
 function WindowRow(props: { api: TuiPluginApi; name: string; win?: UsageWindow | null }) {
   const theme = () => props.api.theme.current
@@ -127,6 +132,29 @@ function AccountRow(props: {
   )
 }
 
+function OpenaiSection(props: { api: TuiPluginApi; usage: OpenaiUsage }) {
+  const theme = () => props.api.theme.current
+  return (
+    <box flexDirection="column">
+      <box flexDirection="row" gap={1}>
+        <text fg={theme().text}>{props.usage.email ?? "已登录"}</text>
+        <Show when={props.usage.planType}>
+          <text fg={theme().textMuted}>{props.usage.planType}</text>
+        </Show>
+      </box>
+      <box flexDirection="column" paddingLeft={4}>
+        <Show when={props.usage.needsReauth}>
+          <text fg={theme().warning}>需重新登录(用 opencode auth login 重新登录 OpenAI)</text>
+        </Show>
+        <Show when={props.usage.error}>
+          <text fg={theme().error}>{props.usage.error}</text>
+        </Show>
+        <For each={props.usage.windows}>{(win) => <WindowRow api={props.api} name={win.label} win={win} />}</For>
+      </box>
+    </box>
+  )
+}
+
 function AccountsPanel(props: {
   api: TuiPluginApi
   accounts: StoredAccount[]
@@ -142,6 +170,13 @@ function AccountsPanel(props: {
   const start = props.accounts.findIndex((account) => account.id === props.activeId)
   const [index, setIndex] = createSignal(start < 0 ? 0 : start)
   const [pendingDelete, setPendingDelete] = createSignal(false)
+  const [tab, setTab] = createSignal(0)
+
+  const tabs = createMemo(() => (props.state().openai ? ["Claude", "ChatGPT"] : ["Claude"]))
+  // The ChatGPT tab appears only once its usage resolves, so clamp rather than read a tab
+  // index that can outlive the tab it pointed at.
+  const activeTab = createMemo(() => Math.min(tab(), tabs().length - 1))
+  const onClaudeTab = () => activeTab() === 0
 
   const usageById = createMemo(() => {
     const map = new Map<string, AccountUsage>()
@@ -186,6 +221,23 @@ function AccountsPanel(props: {
   }
 
   useKeyboard((evt) => {
+    if (evt.name === "tab" || evt.name === "right" || evt.name === "l") {
+      evt.preventDefault()
+      evt.stopPropagation()
+      setPendingDelete(false)
+      setTab((t) => (t + 1) % tabs().length)
+      return
+    }
+    if (evt.name === "left" || evt.name === "h") {
+      evt.preventDefault()
+      evt.stopPropagation()
+      setPendingDelete(false)
+      setTab((t) => (t + tabs().length - 1) % tabs().length)
+      return
+    }
+    // Account actions belong to the Claude tab only; the ChatGPT tab is read-only, so
+    // letting enter/d/m through there would act on an invisible Claude selection.
+    if (!onClaudeTab()) return
     if (evt.name === "d") {
       evt.preventDefault()
       evt.stopPropagation()
@@ -228,31 +280,57 @@ function AccountsPanel(props: {
 
   return (
     <box paddingTop={1} paddingBottom={1} paddingLeft={2} paddingRight={2} gap={1} flexDirection="column">
-      <box flexDirection="row" justifyContent="space-between">
+      <box flexDirection="row" justifyContent="center" width="100%">
         <text fg={theme().text}>
-          <b>Claude 账号用量</b>
+          <b>账号用量</b>
         </text>
-        <text fg={theme().textMuted}>↑↓ 选择 · enter 切换 · m 标记不自动切 · d 删除 · esc 关闭</text>
       </box>
-      <For each={accounts()}>
-        {(account, i) => (
-          <AccountRow
-            api={api}
-            account={account}
-            activeId={props.activeId}
-            usage={usageById().get(account.id)}
-            selected={i() === index()}
-            loading={props.state().loading}
-            pendingDelete={pendingDelete() && i() === index()}
-          />
+      <box flexDirection="row" gap={2}>
+        <For each={tabs()}>
+          {(label, i) => {
+            const on = () => activeTab() === i()
+            return <text fg={on() ? theme().primary : theme().textMuted}>{on() ? <b>{label}</b> : label}</text>
+          }}
+        </For>
+      </box>
+      <Show when={currentConversation(api)}>
+        {(current) => (
+          <box flexDirection="row" gap={1}>
+            <text fg={theme().textMuted}>当前对话</text>
+            <text fg={theme().text}>{current()}</text>
+          </box>
         )}
-      </For>
+      </Show>
+      <Show when={onClaudeTab()}>
+        <For each={accounts()}>
+          {(account, i) => (
+            <AccountRow
+              api={api}
+              account={account}
+              activeId={props.activeId}
+              usage={usageById().get(account.id)}
+              selected={i() === index()}
+              loading={props.state().loading}
+              pendingDelete={pendingDelete() && i() === index()}
+            />
+          )}
+        </For>
+      </Show>
+      <Show when={!onClaudeTab()}>
+        <Show when={props.state().openai}>{(usage) => <OpenaiSection api={api} usage={usage()} />}</Show>
+      </Show>
       <Show when={props.state().error}>
         <text fg={theme().error}>{props.state().error}</text>
       </Show>
-      <Show when={props.state().updatedAt}>
-        <text fg={theme().textMuted}>更新于 {clockTime(props.state().updatedAt!)}</text>
-      </Show>
+      <box flexDirection="row" justifyContent="space-between" gap={2}>
+        <text fg={theme().textMuted}>
+          {onClaudeTab() ? "↑↓ 选择 · enter 切换 · m 不自动切 · d 删除" : "仅展示,暂不支持切号"}
+          {tabs().length > 1 ? " · tab 切页" : ""} · esc 关闭
+        </text>
+        <Show when={props.state().updatedAt}>
+          <text fg={theme().textMuted}>更新于 {clockTime(props.state().updatedAt!)}</text>
+        </Show>
+      </box>
     </box>
   )
 }
