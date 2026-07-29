@@ -13,6 +13,8 @@ mock.module("./constants.ts", () => ({
   PROFILE_ENDPOINT: "https://api.anthropic.com/api/oauth/profile",
   OAUTH_BETA: "oauth-2025-04-20",
   OPENAI_USAGE_ENDPOINT: "https://chatgpt.com/backend-api/wham/usage",
+  OPENAI_CLIENT_ID: "app_EMoamEEZ73f0CkXaXp7hrann",
+  OPENAI_TOKEN_URL: "https://auth.openai.com/oauth/token",
   TOKEN_EXPIRY_BUFFER_MS: 60_000,
   INACTIVE_REFRESH_THRESHOLD_MS: 30 * 60_000,
   ACTIVE_WAIT_TIMEOUT_MS: 8_000,

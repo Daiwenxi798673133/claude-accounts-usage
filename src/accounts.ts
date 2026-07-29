@@ -4,6 +4,8 @@ import { join, dirname } from "node:path"
 import { log } from "./logger.ts"
 import { withFileLock } from "./lockfile.ts"
 
+export type ProviderId = "anthropic" | "openai"
+
 export type StoredAccount = {
   id: string
   label: string
@@ -12,12 +14,51 @@ export type StoredAccount = {
   expires?: number
   excluded?: boolean
   needsReauth?: boolean
+  // Absent ⇒ anthropic (read it through providerOf, never directly). Every record written
+  // by a pre-multi-provider release lacks this field, and back-filling it on load would
+  // rewrite a store that an older installed version still reads — hence a read-time
+  // default instead of a migration.
+  provider?: ProviderId
+  // ChatGPT account id, needed alongside the token when switching an openai account;
+  // anthropic records identify themselves by `id` alone and leave this unset.
+  accountId?: string
+  lastActiveAt?: number
 }
 
 export type AccountsFile = {
   version: number
+  // `activeId` stays ANTHROPIC-ONLY and openai gets its own field on purpose: one shared
+  // field would let an openai switch overwrite the anthropic bookkeeping (and vice versa),
+  // silently detaching auth.json's `anthropic` entry from the record we believe is active.
+  // Callers must go through activeIdOf / setActiveIdOf rather than pick a field by hand.
   activeId?: string
+  openaiActiveId?: string
   accounts: StoredAccount[]
+}
+
+// A table rather than a ternary so adding a ProviderId is a COMPILE error until its own
+// active-id field is declared here — the alternative silently aliases it onto `activeId`.
+const ACTIVE_ID_FIELD: Record<ProviderId, "activeId" | "openaiActiveId"> = {
+  anthropic: "activeId",
+  openai: "openaiActiveId",
+}
+
+export function providerOf(account: StoredAccount): ProviderId {
+  return account.provider ?? "anthropic"
+}
+
+// The ONLY sanctioned way to obtain a per-provider candidate list. Filtering `accounts` by
+// hand invites `account.provider === "anthropic"`, which drops every legacy record.
+export function accountsOf(file: AccountsFile, provider: ProviderId): StoredAccount[] {
+  return file.accounts.filter((account) => providerOf(account) === provider)
+}
+
+export function activeIdOf(file: AccountsFile, provider: ProviderId): string | undefined {
+  return file[ACTIVE_ID_FIELD[provider]]
+}
+
+export function setActiveIdOf(file: AccountsFile, provider: ProviderId, id: string | undefined): void {
+  file[ACTIVE_ID_FIELD[provider]] = id
 }
 
 export type AnthropicOauth = {
@@ -129,6 +170,10 @@ export async function loadAccounts(): Promise<AccountsFile> {
   return {
     version: data?.version ?? 1,
     activeId: data?.activeId,
+    // Must be carried through even though nothing in this wave writes it: loadAccounts is
+    // the sole input of every saveAccounts, so omitting a field here silently ERASES it
+    // from the file on the next unrelated write.
+    openaiActiveId: data?.openaiActiveId,
     accounts: Array.isArray(data?.accounts)
       ? (data!.accounts as StoredAccount[]).filter((account) => typeof account.id === "string" && account.id.length > 0)
       : [],

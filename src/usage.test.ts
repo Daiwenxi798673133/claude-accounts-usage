@@ -121,7 +121,7 @@ globalThis.fetch = (async (input, init) => {
 })
 
 const { acquireActiveAccess, collectAllUsage, autoCapture, switchToAccount, refreshToken, retryFlaggedRefresh } = await import(join(SRC, "usage.ts"))
-const { applyToken } = await import(join(SRC, "accounts.ts"))
+const { applyToken, loadAccounts, saveAccounts, upsertAccount, providerOf, accountsOf, activeIdOf, setActiveIdOf } = await import(join(SRC, "accounts.ts"))
 let keeper
 try { keeper = await import(join(SRC, "keeper.ts")) } catch { keeper = { keeperTick: async () => {}, onAuthJsonChanged: async () => {} } }
 const reset = (mode) => { posts = 0; usageFetches = 0; profileFetches = 0; refreshMode = mode; rotated = { access_token: "", refresh_token: "", expires_in: 3600 }; usageBody = {}; lastRefreshInput = undefined; refreshInputs.length = 0; slowMs = 50; stealTarget = undefined; profileUuid = "u1" }
@@ -528,6 +528,82 @@ writeAccounts({ version: 1, activeId: "fbl", accounts: [{ id: "fbl", label: "FBL
   results.scoped_fable = { scoped: row?.usage?.scoped ?? null, sevenDayOpus: row?.usage?.seven_day_opus ?? null, hasFiveHour: Boolean(row?.usage?.five_hour) }
 }
 
+// ---- provider-aware pool (accounts.ts): legacy store loads unchanged, pools independent ----
+// Runs in the child because the REAL accounts.ts is only linkable here (see header) and its
+// ACCOUNTS_PATH is homedir-derived, which only a fresh process with HOME=<tmp> can redirect.
+writeAccounts({ version: 1, activeId: "lg1", accounts: [
+  { id: "lg1", label: "L1", refresh: "lg1-r", access: "lg1-a", expires: future() },
+  { id: "lg2", label: "L2", refresh: "lg2-r", access: "lg2-a", expires: future() },
+] })
+{
+  const legacy = await loadAccounts()
+  await saveAccounts(legacy)
+  const after = readAccounts()
+  results.prov_legacy = {
+    providers: legacy.accounts.map((a) => providerOf(a)),
+    anthropicIds: accountsOf(legacy, "anthropic").map((a) => a.id),
+    openaiCount: accountsOf(legacy, "openai").length,
+    anthropicActive: activeIdOf(legacy, "anthropic"),
+    openaiActive: activeIdOf(legacy, "openai") ?? null,
+    providerKeyWritten: after.accounts.some((a) => "provider" in a),
+    openaiActiveKeyWritten: "openaiActiveId" in after,
+    activeIdAfter: after.activeId,
+    idsAfter: after.accounts.map((a) => a.id),
+  }
+}
+
+writeAccounts({ version: 1, activeId: "aA", openaiActiveId: "oB", accounts: [
+  { id: "aA", label: "A", refresh: "aA-r" },
+  { id: "oB", label: "B", refresh: "oB-r", provider: "openai", accountId: "acct-oB", lastActiveAt: 111 },
+  { id: "aC", label: "C", refresh: "aC-r", provider: "anthropic" },
+] })
+{
+  const mixed = await loadAccounts()
+  const openai = accountsOf(mixed, "openai")
+  results.prov_mixed = {
+    anthropicIds: accountsOf(mixed, "anthropic").map((a) => a.id),
+    openaiIds: openai.map((a) => a.id),
+    openaiAccountId: openai[0]?.accountId,
+    openaiLastActiveAt: openai[0]?.lastActiveAt,
+    anthropicActive: activeIdOf(mixed, "anthropic"),
+    openaiActive: activeIdOf(mixed, "openai"),
+  }
+}
+
+writeAccounts({ version: 1, accounts: [{ id: "oOnly", label: "O", refresh: "o-r", provider: "openai" }] })
+{
+  const openaiOnly = await loadAccounts()
+  results.prov_empty = {
+    anthropic: accountsOf(openaiOnly, "anthropic"),
+    openaiIds: accountsOf(openaiOnly, "openai").map((a) => a.id),
+  }
+}
+
+{
+  const file = { version: 1, activeId: "aKeep", openaiActiveId: "oKeep", accounts: [] }
+  setActiveIdOf(file, "openai", "oNew")
+  const afterOpenaiSet = { activeId: file.activeId, openaiActiveId: file.openaiActiveId }
+  setActiveIdOf(file, "anthropic", "aNew")
+  const afterAnthropicSet = { activeId: file.activeId, openaiActiveId: file.openaiActiveId }
+  setActiveIdOf(file, "openai", undefined)
+  results.prov_active = {
+    afterOpenaiSet,
+    afterAnthropicSet,
+    afterOpenaiClear: { activeId: activeIdOf(file, "anthropic"), openaiActiveId: activeIdOf(file, "openai") ?? null },
+  }
+}
+
+writeAccounts({ version: 1, activeId: "up0", openaiActiveId: "oKeep", accounts: [{ id: "up0", label: "U0", refresh: "up0-r" }] })
+{
+  await upsertAccount("up1", "U1", { refresh: "up1-r", access: "up1-a", expires: future() })
+  const after = readAccounts()
+  results.prov_upsert = {
+    activeId: after.activeId,
+    openaiActiveId: after.openaiActiveId,
+    newProvider: after.accounts.find((a) => a.id === "up1")?.provider ?? null,
+  }
+}
+
 writeFileSync(OUT, JSON.stringify(results))
 test("acquireActiveAccess scenarios executed", () => {})
 `
@@ -625,7 +701,36 @@ type Results = {
   keeper_active: KeeperActiveRow; keeper_active_running: KeeperActiveRow; keeper_active_dead: KeeperActiveDeadRow
   switch_no_adopt_flagged: SwitchNoAdoptRow; acquire_no_adopt_flagged: AcquireNoAdoptRow; retry_no_adopt_flagged: RetryNoAdoptRow
   scoped_fable: { scoped: Array<{ label: string; utilization: number; resets_at?: string }> | null; sevenDayOpus: unknown; hasFiveHour: boolean }
+  prov_legacy: ProvLegacyRow; prov_mixed: ProvMixedRow; prov_empty: ProvEmptyRow
+  prov_active: ProvActiveRow; prov_upsert: ProvUpsertRow
 }
+type ProvLegacyRow = {
+  providers: string[]
+  anthropicIds: string[]
+  openaiCount: number
+  anthropicActive?: string
+  openaiActive: string | null
+  providerKeyWritten: boolean
+  openaiActiveKeyWritten: boolean
+  activeIdAfter?: string
+  idsAfter: string[]
+}
+type ProvMixedRow = {
+  anthropicIds: string[]
+  openaiIds: string[]
+  openaiAccountId?: string
+  openaiLastActiveAt?: number
+  anthropicActive?: string
+  openaiActive?: string
+}
+type ProvEmptyRow = { anthropic: unknown[]; openaiIds: string[] }
+type ProvActiveIds = { activeId?: string; openaiActiveId?: string }
+type ProvActiveRow = {
+  afterOpenaiSet: ProvActiveIds
+  afterAnthropicSet: ProvActiveIds
+  afterOpenaiClear: { activeId?: string; openaiActiveId: string | null }
+}
+type ProvUpsertRow = { activeId?: string; openaiActiveId?: string; newProvider: string | null }
 
 const runnerDir = mkdtempSync(join(tmpdir(), "cau-parent-"))
 const runnerPath = join(runnerDir, "runner.test.ts")
@@ -1221,4 +1326,49 @@ test("collectAllUsage normalizes limits[] weekly_scoped into usage.scoped (Fable
   expect(byLabel.Cove.resets_at).toBeUndefined()
   expect(r.scoped_fable.hasFiveHour).toBe(true)
   expect(r.scoped_fable.sevenDayOpus).toBeNull()
+})
+
+test("P1:旧版 claude-accounts.json(无 provider 字段)照旧加载,每条都读作 anthropic", () => {
+  expect(r.prov_legacy.providers).toEqual(["anthropic", "anthropic"])
+  expect(r.prov_legacy.anthropicIds).toEqual(["lg1", "lg2"])
+  expect(r.prov_legacy.anthropicActive).toBe("lg1")
+  expect(r.prov_legacy.openaiActive).toBeNull()
+})
+
+// Zero-migration guard: a load→save round trip must neither stamp provider onto records nor
+// introduce openaiActiveId, or an older installed version would read a store it never wrote.
+test("P2:load→save 往返不写回 provider、不新增 openaiActiveId,activeId 与账号顺序原样保留", () => {
+  expect(r.prov_legacy.providerKeyWritten).toBe(false)
+  expect(r.prov_legacy.openaiActiveKeyWritten).toBe(false)
+  expect(r.prov_legacy.activeIdAfter).toBe("lg1")
+  expect(r.prov_legacy.idsAfter).toEqual(["lg1", "lg2"])
+})
+
+test("P3:accountsOf 正确切分混合池 —— 无 provider 的旧记录归 anthropic,新字段随记录带出", () => {
+  expect(r.prov_mixed.anthropicIds).toEqual(["aA", "aC"])
+  expect(r.prov_mixed.openaiIds).toEqual(["oB"])
+  expect(r.prov_mixed.openaiAccountId).toBe("acct-oB")
+  expect(r.prov_mixed.openaiLastActiveAt).toBe(111)
+})
+
+test("P4:accountsOf 对没有账号的 provider 返回空数组,不返回 undefined", () => {
+  expect(r.prov_empty.anthropic).toEqual([])
+  expect(r.prov_empty.openaiIds).toEqual(["oOnly"])
+  expect(r.prov_legacy.openaiCount).toBe(0)
+})
+
+test("P5:activeIdOf / setActiveIdOf 两个池完全独立 —— 设置一个绝不扰动另一个", () => {
+  expect(r.prov_mixed.anthropicActive).toBe("aA")
+  expect(r.prov_mixed.openaiActive).toBe("oB")
+  expect(r.prov_active.afterOpenaiSet).toEqual({ activeId: "aKeep", openaiActiveId: "oNew" })
+  expect(r.prov_active.afterAnthropicSet).toEqual({ activeId: "aNew", openaiActiveId: "oNew" })
+  expect(r.prov_active.afterOpenaiClear).toEqual({ activeId: "aNew", openaiActiveId: null })
+})
+
+// upsertAccount stays anthropic-only this wave: it must keep claiming activeId and must never
+// touch openaiActiveId, or an anthropic auto-capture would hijack the ChatGPT pool's pointer.
+test("P6:upsertAccount 行为不变 —— 仍写 activeId、保留 openaiActiveId、不写 provider 字段", () => {
+  expect(r.prov_upsert.activeId).toBe("up1")
+  expect(r.prov_upsert.openaiActiveId).toBe("oKeep")
+  expect(r.prov_upsert.newProvider).toBeNull()
 })

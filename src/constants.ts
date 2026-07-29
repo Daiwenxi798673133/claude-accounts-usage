@@ -16,6 +16,15 @@ export const OAUTH_BETA = "oauth-2025-04-20"
 // The sibling `/codex/usage` path answers 403 for OAuth subscription tokens — use this one.
 export const OPENAI_USAGE_ENDPOINT = "https://chatgpt.com/backend-api/wham/usage"
 
+// ChatGPT OAuth client_id + refresh endpoint, identical to the ones OpenCode's own
+// built-in codex plugin uses, so a chain minted by its login flow is refreshable here.
+// The refresh POST must stay form-urlencoded to match that plugin; the Rust Codex CLI
+// posts JSON to the same URL, and copying the CLI instead would diverge from the client
+// that actually owns the `openai` auth.json entry.
+export const OPENAI_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
+
+export const OPENAI_TOKEN_URL = "https://auth.openai.com/oauth/token"
+
 // Refresh slightly before real expiry so neither ex-machina nor the usage call
 // receives an already-stale access token.
 export const TOKEN_EXPIRY_BUFFER_MS = 60_000
