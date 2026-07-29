@@ -2,10 +2,11 @@ import {
   applyToken,
   loadAccounts,
   providerOf,
-  readAuthOpenai,
+  readOpenaiSlotState,
   saveAccounts,
   withAuthLock,
   type OpenaiOauth,
+  type OpenaiSlotRead,
   type StoredAccount,
 } from "./accounts.ts"
 import { INACTIVE_REFRESH_THRESHOLD_MS, OPENAI_KEEPALIVE_ENABLED, OPENAI_QUARANTINE_MS } from "./constants.ts"
@@ -44,7 +45,9 @@ export type OpenaiKeepaliveSkip =
   | "not-openai"
   | "no-account-id"
   | "accountid-drift"
+  | "slot-unreadable"
   | "slot-occupant"
+  | "unknown-history"
   | "quarantine"
   | "needs-reauth"
   | "not-stale"
@@ -80,7 +83,11 @@ function isRefresh429Cooldown(refresh: string): boolean {
 }
 
 // Returns the reason this account must NOT be refreshed, or undefined when INV-O1 holds for it.
-function refuse(account: StoredAccount, slot: OpenaiOauth | undefined, now: number): OpenaiKeepaliveSkip | undefined {
+// EVERY branch here fails CLOSED: an input that is missing, malformed or unreadable must produce a
+// refusal, never permission. "Unknown ⇒ allow" anywhere in this function is a bug of the worst kind
+// available in this codebase, because what it permits is a POST that can permanently kill a user's
+// account. Conjuncts below are ordered cheapest-first only for the quality of the logged reason.
+function refuse(account: StoredAccount, read: OpenaiSlotRead, now: number): OpenaiKeepaliveSkip | undefined {
   // INV-P1 choke point, same role as switchToAccount's: a caller handing an anthropic id here would
   // POST that account's refresh token to auth.openai.com, and the resulting 400 would brand a
   // healthy Claude account as needing re-login.
@@ -104,10 +111,16 @@ function refuse(account: StoredAccount, slot: OpenaiOauth | undefined, now: numb
   // its chain in the first place would still pass. Nothing can produce one today, and keeping it
   // that way is exactly why the refresh below deliberately does not write fresh.accountId.
   if (account.id !== `${OPENAI_ID_PREFIX}${account.accountId}`) return "accountid-drift"
-  // Slot absent ⇒ nothing for codex to refresh, so every stored chain is ours alone. A
-  // `{type:"api"}` entry also reads as absent (readAuthOpenai narrows to oauth) and that is
-  // correct: a pasted API key has no refresh chain at all.
-  if (slot && isSlotOccupant(account, slot)) return "slot-occupant"
+  // FAIL CLOSED on ignorance. This used to read `if (slot && isSlotOccupant(...))`, where a slot we
+  // could not READ arrived as the same undefined as a slot that is genuinely empty — and the effect
+  // of that `slot &&` was to skip the occupant check entirely, i.e. "we cannot see the slot,
+  // therefore no chain is codex's". That inverts INV-O1's premise. An unreadable slot may still hold
+  // a live occupant, so nothing is refreshable until we can see it again.
+  if (read.state === "unreadable") return "slot-unreadable"
+  // Only a DEFINITIVELY empty slot may skip the occupant check, and then the reasoning is sound
+  // rather than assumed: no `openai` key, a `{type:"api"}` key, or an entry carrying no refresh all
+  // mean codex holds no chain it could rotate, so every stored chain really is ours alone.
+  if (read.state === "oauth" && isSlotOccupant(account, read.slot)) return "slot-occupant"
   // THE QUARANTINE, and it is NOT redundant with the check above — do not delete it as such. A
   // switch EVICTS an account from the slot while a codex request for it may still be in flight, and
   // that request will rotate the tip we just captured; refreshing inside that window is precisely
@@ -123,7 +136,14 @@ function refuse(account: StoredAccount, slot: OpenaiOauth | undefined, now: numb
   // evicted and middle occupants are exposed, and any scenario able to move the clock that far
   // (long sleep, VM resume, NTP step) has almost certainly already killed those accounts' in-flight
   // codex requests along with their sockets.
-  if (now - (account.lastActiveAt ?? 0) <= OPENAI_QUARANTINE_MS) return "quarantine"
+  // FAIL CLOSED on a stamp that is absent or not a finite number, instead of the old `?? 0` reading
+  // an absent stamp as "infinitely long ago" — the same unknown-⇒-allow shape as the slot check
+  // above. Every openai record this codebase writes is created BY absorbOpenaiSlot, which stamps it
+  // in the same breath, so a record without a usable stamp is one we did not write (a hand-edited
+  // store) and its slot history is precisely the unknown the quarantine exists to refuse. It costs
+  // nothing real: such a record becomes eligible as soon as it has been seen in the slot once.
+  if (typeof account.lastActiveAt !== "number" || !Number.isFinite(account.lastActiveAt)) return "unknown-history"
+  if (now - account.lastActiveAt <= OPENAI_QUARANTINE_MS) return "quarantine"
   if (account.needsReauth) return "needs-reauth"
   if (!isStale(account)) return "not-stale"
   if (isRefresh429Cooldown(account.refresh)) return "cooldown-429"
@@ -161,12 +181,12 @@ export async function keepOpenaiAccountFresh(id: string): Promise<OpenaiKeepaliv
     // bookkeeping and can be stale for reasons ranging from an out-of-band `opencode auth login` to
     // another OpenCode instance having switched accounts; believing it over the file on disk is
     // exactly how INV-O1 gets fooled into refreshing the live slot occupant.
-    const slot = await readAuthOpenai()
+    const read = await readOpenaiSlotState()
     const file = await loadAccounts()
     const account = file.accounts.find((item) => item.id === id)
     if (!account) return { refreshed: false, skipped: "not-found" }
 
-    const skipped = refuse(account, slot, Date.now())
+    const skipped = refuse(account, read, Date.now())
     if (skipped) {
       log.debug("openai-keepalive:skip", { id, reason: skipped })
       if (skipped === "needs-reauth") return { refreshed: false, skipped, needsReauth: true }

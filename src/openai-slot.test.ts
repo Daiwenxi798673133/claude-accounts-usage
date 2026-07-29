@@ -432,12 +432,18 @@ test("S12:目标缺 accountId → 拒绝切换(否则会造出此后无法覆盖
 // occupant was evicted, so capture is deliberately no longer a PURE no-op: it stamps the quarantine
 // clock and nothing else. It must still never throw and never adopt (this runs from a background
 // tick), which is what the remaining assertions pin.
-test("S13:归档在 auth.json 缺失 / 无 openai 条目 / API key 条目下都绝不抛错、绝不采纳,只起隔离计时并清空活跃指针", () => {
+// All three quarantine and none throws. They part company on the pointer, and that split is the
+// knowledge/ignorance line: a file that PARSED and holds no ChatGPT chain is evidence that nobody is
+// active, so the pointer is cleared; a file we could not read at all is not, so it is preserved —
+// asserting "nobody is in use" from a failed read is the same falsehood as naming the wrong account.
+test("S13:归档在 auth.json 缺失 / 无 openai 条目 / API key 条目下都绝不抛错、绝不采纳,只起隔离计时;确知为空才清空活跃指针,读不到则保留", () => {
   for (const row of [r.noop_missing, r.noop_no_entry, r.noop_api]) {
     expect(row.threw).toBe(false)
     expect(row.returnedUndefined).toBe(true)
     expect(row.storeUnchanged).toBe(true)
     expect(row.quarantined).toBe(true)
-    expect(row.openaiActiveId).toBe("<cleared>")
   }
+  expect(r.noop_no_entry.openaiActiveId).toBe("<cleared>")
+  expect(r.noop_api.openaiActiveId).toBe("<cleared>")
+  expect(r.noop_missing.openaiActiveId).toBe("openai:acct-A")
 })

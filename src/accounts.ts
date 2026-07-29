@@ -198,11 +198,44 @@ export async function readAuthAnthropic(): Promise<AnthropicOauth | undefined> {
   return undefined
 }
 
+// THREE-WAY read of the openai slot, for the two SAFETY-CRITICAL callers only (the keepalive
+// predicate and the capture protocol). readAuthOpenai below collapses "the file says there is no
+// ChatGPT oauth entry" and "we could not read the file at all" into the same undefined. That is
+// harmless for the panel — both mean "nothing to show" — and it is NOT harmless for INV-O1, where
+// the first is EVIDENCE and the second is IGNORANCE: "we cannot see the slot, therefore no chain is
+// codex's" inverts the entire premise. Anything deciding whether a refresh token may be POSTed must
+// branch on the difference and refuse on ignorance.
+export type OpenaiSlotRead =
+  | { state: "oauth"; slot: OpenaiOauth & { refresh: string } }
+  | { state: "absent" }
+  | { state: "unreadable" }
+
+export async function readOpenaiSlotState(): Promise<OpenaiSlotRead> {
+  const auth = await readJson<Record<string, unknown>>(await resolveAuthJsonPath())
+  // readJson swallows a missing file, a permissions error, unparseable JSON and fd exhaustion alike,
+  // so a non-object here means "we learned nothing", NEVER "there is nothing".
+  if (typeof auth !== "object" || auth === null || Array.isArray(auth)) return { state: "unreadable" }
+  const entry = auth["openai"]
+  const oauth = entry && typeof entry === "object" && (entry as OpenaiOauth).type === "oauth" ? (entry as OpenaiOauth) : undefined
+  // An oauth entry WITHOUT a refresh token is reported as absent, not as an occupied slot, and the
+  // distinction is load-bearing for the caller: codex cannot rotate a chain it does not hold, so
+  // there is positively nothing of codex's in the slot. It also guarantees every "oauth" result
+  // carries an exact chain identity, so the occupant comparison can never be left with nothing to
+  // compare (which would silently degrade into a non-match, i.e. permission).
+  if (oauth?.refresh) return { state: "oauth", slot: { ...oauth, refresh: oauth.refresh } }
+  // Parsed fine: no `openai` key, an api key, or a shape carrying no chain. All are positive
+  // evidence that no ChatGPT OAuth chain occupies the slot.
+  return { state: "absent" }
+}
+
 // Narrowed to oauth, so a `{type:"api"}` key entry reads as undefined here — anything that
 // must REFUSE such an entry has to read the raw value instead (src/openai-slot.ts).
 // OpenCode's built-in codex plugin remains the `openai` entry's sole REFRESHER; the only
 // sanctioned writer on our side is the slot protocol in src/openai-slot.ts, which never
 // POSTs that one-shot chain.
+// Kept EXACTLY as it was rather than reimplemented over readOpenaiSlotState: openai-usage.ts needs
+// only `access` and legitimately fetches usage for an entry that carries no refresh, which that
+// stricter reader deliberately reports as absent.
 export async function readAuthOpenai(): Promise<OpenaiOauth | undefined> {
   const auth = await readJson<Record<string, unknown>>(await resolveAuthJsonPath())
   const entry = auth?.["openai"]

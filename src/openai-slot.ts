@@ -5,8 +5,8 @@ import {
   getAuthJsonPath,
   loadAccounts,
   providerOf,
-  readAuthOpenai,
   readJson,
+  readOpenaiSlotState,
   saveAccounts,
   setActiveIdOf,
   withAuthLock,
@@ -122,9 +122,9 @@ async function commitSlot(token: OpenaiSlotToken, seenRefresh: string | undefine
 // whenever it was last seen and became refreshable the moment that stamp aged out.
 // Caller MUST already hold withAuthLock.
 async function captureInLock(): Promise<StoredAccount | undefined> {
-  const slot = await readAuthOpenai()
+  const read = await readOpenaiSlotState()
   const file = await loadAccounts()
-  const record = slot ? absorbOpenaiSlot(file, slot) : undefined
+  const record = read.state === "oauth" ? absorbOpenaiSlot(file, read.slot) : undefined
   const believedId = activeIdOf(file, "openai")
 
   // INV-O1, THE BROAD QUARANTINE. Fires whenever the occupant is not the record we believed was
@@ -161,22 +161,20 @@ async function captureInLock(): Promise<StoredAccount | undefined> {
     // every tick re-stamped the whole pool and keepalive never ran). That relief is a CONSEQUENCE, not
     // the reason — do NOT "optimise" this clear away on the grounds that the loop is gone anyway.
     //
-    // CONSEQUENCE TO UNDERSTAND BEFORE CHANGING ANY OF THIS: after the clear, believedId and record
-    // are both undefined on the next capture, so `evicted` is false and no further quarantine fires.
-    // The evicted occupant therefore gets exactly ONE window. That is sound for the three knowable
-    // forms — an api key, an absent entry and a genuinely missing file all mean codex holds no OAuth
-    // credential at all, so once the window closes nobody is rotating those chains. It is NOT sound
-    // for a file that is merely UNREADABLE while still containing a live entry, because readJson
-    // flattens "absent" and "unreadable" into the same undefined: we would clear, quarantine once,
-    // and then consider the live occupant refreshable. What keeps that unreachable is that codex
-    // reads the SAME file from the SAME process as the SAME uid — a read failure that blinds us
-    // blinds it too, so it cannot be rotating what it cannot read — plus the next capture (one tick)
-    // re-adopting the occupant well inside the window. If readAuthOpenai ever gains a path that can
-    // fail for us but not for codex, this clear must be split by cause.
-    if (evicted) {
-      setActiveIdOf(file, "openai", undefined)
-      await saveAccounts(file)
-    }
+    // SPLIT BY CAUSE, which is what makes the clear safe. After a clear, believedId and record are
+    // both undefined next time, so `evicted` is false and no further quarantine fires — the evicted
+    // occupant gets exactly ONE window. That is only sound when we KNOW the slot holds no chain of
+    // codex's: an api key, no `openai` key, or an entry carrying no refresh. It is NOT sound when we
+    // merely failed to READ the slot, because the file may still hold a live occupant — clearing then
+    // would end the quarantine after one window and hand that live chain to the keepalive.
+    // So on `unreadable` we quarantine but do NOT clear: an unreadable slot is not evidence of an
+    // empty one, and asserting "nobody is active" from ignorance is the same falsehood as asserting
+    // the wrong account. That deliberately keeps re-quarantining on every capture for as long as the
+    // read keeps failing — conservative on BOTH axes at once (nothing is refreshed, and the panel
+    // keeps its last known truth instead of inventing an empty one), and it self-heals the moment one
+    // read succeeds.
+    if (read.state !== "unreadable") setActiveIdOf(file, "openai", undefined)
+    if (evicted) await saveAccounts(file)
     return undefined
   }
   // INV-O3: the slot is the truth, so bookkeeping follows the occupant here — never the

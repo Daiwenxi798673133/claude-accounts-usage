@@ -46,6 +46,13 @@ const soon = () => Date.now() + 10 * 60000
 const oa = (access, refresh, expires, accountId) => ({ type: "oauth", access, refresh, expires, accountId })
 const writeAuthRaw = (obj) => writeFileSync(authPath, JSON.stringify(obj))
 const dropAuth = () => { try { unlinkSync(authPath) } catch {} }
+// "The slot is DEFINITIVELY empty", which is what almost every scenario below means and which a
+// MISSING file no longer expresses: readOpenaiSlotState reports an unreadable file as ignorance, and
+// INV-O1 refuses on ignorance. Scenarios that want an empty slot must therefore present a file that
+// parses and simply has no \`openai\` entry. Only the two scenarios whose SUBJECT is a bad read use
+// dropAuth()/garbage.
+const emptySlot = () => writeAuthRaw({})
+const unreadableSlot = () => writeFileSync(authPath, "{ this is not json")
 const writeAccounts = (obj) => writeFileSync(accountsPath, JSON.stringify(obj))
 const accountsText = () => readFileSync(accountsPath, "utf8")
 const authText = () => { try { return readFileSync(authPath, "utf8") } catch { return "<absent>" } }
@@ -114,7 +121,7 @@ const results = {}
 // the very thing KA1/KA2 measure. With the field unset there is nothing to evict, capture is a true
 // no-op, and the only variable left is the flag.
 const seedGate = () => {
-  dropAuth()
+  emptySlot()
   writeAccounts({ version: 1, accounts: [oaRec("acct-B", "oa-B-r")] })
 }
 reset(); seedGate()
@@ -164,7 +171,7 @@ if (FLAG) {
 
   // ---- the quarantine, isolated: same account, ONLY lastActiveAt differs across the two runs.
   const seedQuarantine = (lastActiveAt) => {
-    dropAuth()
+    emptySlot()
     writeAccounts({ version: 1, accounts: [oaRec("acct-Q", "oa-Q-r", { lastActiveAt })] })
   }
   reset(); seedQuarantine(Date.now() - QUARANTINE_MS / 10)
@@ -208,7 +215,7 @@ if (FLAG) {
 
   // ---- the rotated tip is persisted INSIDE the lock hold, not after it.
   reset(); slowMs = 60
-  dropAuth()
+  emptySlot()
   writeAccounts({ version: 1, accounts: [oaRec("acct-L", "oa-L-r")] })
   {
     const inflight = keepOpenaiAccountFresh("openai:acct-L")
@@ -220,7 +227,7 @@ if (FLAG) {
 
   // ---- refresh_token_reused ⇒ needsReauth, and NEVER probed again on a later tick.
   reset("reused")
-  dropAuth()
+  emptySlot()
   writeAccounts({ version: 1, accounts: [oaRec("acct-R", "oa-R-r")] })
   {
     const out = await keepOpenaiAccountFresh("openai:acct-R")
@@ -233,7 +240,7 @@ if (FLAG) {
   // ---- adopt-foreign-rotation: another process rotated the record while we POSTed ⇒ adopt, do NOT
   // flag, and do NOT write our own pre-rotation snapshot back over the winner's tip.
   reset("steal")
-  dropAuth()
+  emptySlot()
   writeAccounts({ version: 1, accounts: [oaRec("acct-S", "oa-S-r")] })
   steal = { id: "openai:acct-S", refresh: "oa-S-r-WINNER", access: "oa-S-a-WINNER", expires: future() }
   {
@@ -245,7 +252,7 @@ if (FLAG) {
   // ---- ...but a record that is ALREADY flagged is never adopted: that would clear another
   // process's dead-chain verdict.
   reset("steal")
-  dropAuth()
+  emptySlot()
   writeAccounts({ version: 1, accounts: [oaRec("acct-F", "oa-F-r")] })
   steal = { id: "openai:acct-F", refresh: "oa-F-r-OTHER", access: "oa-F-a-OTHER", expires: future(), flagged: true }
   {
@@ -256,7 +263,7 @@ if (FLAG) {
 
   // ---- a transient 500 must not brand the account and must not wedge it; the tick must survive.
   reset("500")
-  dropAuth()
+  emptySlot()
   writeAccounts({ version: 1, accounts: [oaRec("acct-T", "oa-T-r")] })
   {
     let tickThrew = false
@@ -269,7 +276,7 @@ if (FLAG) {
 
   // ---- a 429 arms a backoff instead of hammering the endpoint.
   reset("429")
-  dropAuth()
+  emptySlot()
   writeAccounts({ version: 1, accounts: [oaRec("acct-9", "oa-9-r")] })
   {
     try { await keepOpenaiAccountFresh("openai:acct-9") } catch {}
@@ -299,7 +306,7 @@ if (FLAG) {
 
   // ---- a record with no accountId cannot be compared to the slot by identity ⇒ refused outright.
   reset()
-  dropAuth()
+  emptySlot()
   writeAccounts({ version: 1, accounts: [{ id: "openai:legacy", label: "L", refresh: "legacy-r", provider: "openai", lastActiveAt: Date.now() - 3 * QUARANTINE_MS }] })
   {
     const before = accountsText()
@@ -309,7 +316,7 @@ if (FLAG) {
 
   // ---- an anthropic id handed to the ChatGPT keepalive is refused before any POST (INV-P1).
   reset()
-  dropAuth()
+  emptySlot()
   writeAccounts({ version: 1, activeId: "anthA", accounts: [{ id: "anthA", label: "A", refresh: "anth-r", access: "anth-a", expires: soon(), accountId: "acct-X", lastActiveAt: 0 }] })
   {
     const out = await keepOpenaiAccountFresh("anthA")
@@ -318,7 +325,7 @@ if (FLAG) {
 
   // ---- a token far from expiry is left alone, and an unknown id is an honest no-op.
   reset()
-  dropAuth()
+  emptySlot()
   writeAccounts({ version: 1, accounts: [oaRec("acct-N", "oa-N-r", { expires: future() })] })
   {
     const out = await keepOpenaiAccountFresh("openai:acct-N")
@@ -415,10 +422,64 @@ if (FLAG) {
       authUnchanged: authText() === authBefore,
     }
   }
+  // The first three are DEFINITIVELY empty (the file parsed and holds no ChatGPT chain), so the
+  // pointer is cleared. The last two are IGNORANCE (missing file, unparseable file) — quarantined
+  // just the same, but the pointer is preserved because we cannot assert nobody is using the slot.
   results.unusable_api = await unusableCase(() => writeAuthRaw({ openai: { type: "api", key: "sk-user-pasted-key" } }))
-  results.unusable_missing = await unusableCase(() => dropAuth())
   results.unusable_no_entry = await unusableCase(() => writeAuthRaw({ anthropic: { type: "oauth", access: "a", refresh: "r", expires: future() } }))
   results.unusable_unattributable = await unusableCase(() => writeAuthRaw({ openai: { type: "oauth", access: "x", refresh: "no-acct-id-r", expires: future() } }))
+  results.unusable_missing = await unusableCase(() => dropAuth())
+  results.unusable_garbage = await unusableCase(() => unreadableSlot())
+
+  // ---- THE FAIL-OPEN, CLOSED. An unreadable slot used to arrive at refuse() as the same undefined a
+  // genuinely empty one does, and the \`slot &&\` guard then skipped the occupant check altogether —
+  // "we cannot see the slot, therefore no chain is codex's". acct-W2 below is PERFECTLY refreshable on
+  // every other conjunct, so it is the account that fail-open would have POSTed. The direct call runs
+  // BEFORE any capture, so no quarantine has been applied yet and refuse() itself is what must refuse.
+  reset()
+  writeAccounts({ version: 1, openaiActiveId: "openai:acct-W", accounts: [
+    oaRec("acct-W", "oa-W-r", { lastActiveAt: OLD_STAMP }),
+    oaRec("acct-W2", "oa-W2-r", { lastActiveAt: OLD_STAMP }),
+  ] })
+  unreadableSlot()
+  {
+    const direct = await keepOpenaiAccountFresh("openai:acct-W2")
+    const postsAfterDirect = openaiPosts
+    await captureOpenaiSlot()
+    const stamp1 = rec("openai:acct-W").lastActiveAt
+    await sleep(12)
+    await captureOpenaiSlot()
+    const stamp2 = rec("openai:acct-W").lastActiveAt
+    await tick()
+    results.unreadable_fail_closed = {
+      directSkip: direct.skipped,
+      postsAfterDirect,
+      pointer: readAccounts().openaiActiveId ?? "<cleared>",
+      stampFresh: Date.now() - stamp1 < QUARANTINE_MS,
+      // Ignorance persists ⇒ the quarantine is deliberately RE-applied every capture, the opposite of
+      // the definitively-empty case. This is the "conservative on both axes" behaviour.
+      requarantined: stamp2 > stamp1,
+      openaiPosts, posted: [...postedRefresh],
+      wRefresh: rec("openai:acct-W").refresh,
+      w2Refresh: rec("openai:acct-W2").refresh,
+    }
+  }
+
+  // ---- a record whose quarantine stamp is absent or not a finite number is unknown HISTORY, and the
+  // old \`?? 0\` read that as "infinitely long ago" — the same unknown-⇒-allow shape. Both shapes are
+  // presented against an otherwise perfectly refreshable record and a definitively empty slot, so the
+  // stamp is the only thing that can refuse them.
+  reset()
+  emptySlot()
+  writeAccounts({ version: 1, accounts: [
+    { id: "openai:acct-H", label: "H", refresh: "oa-H-r", access: "a", expires: soon(), provider: "openai", accountId: "acct-H" },
+    { id: "openai:acct-H2", label: "H2", refresh: "oa-H2-r", access: "a", expires: soon(), provider: "openai", accountId: "acct-H2", lastActiveAt: "yesterday" },
+  ] })
+  {
+    const missing = await keepOpenaiAccountFresh("openai:acct-H")
+    const malformed = await keepOpenaiAccountFresh("openai:acct-H2")
+    results.unknown_history = { missingSkip: missing.skipped, malformedSkip: malformed.skipped, openaiPosts, posted: [...postedRefresh] }
+  }
 
   // ---- the RE-QUARANTINE LOOP must be gone. With the pointer cleared, a parked unusable slot gives
   // the evicted pool exactly ONE window instead of re-stamping it on every capture forever. Captures
@@ -547,7 +608,20 @@ type OnResults = OffResults & {
   unusable_missing: Unusable
   unusable_no_entry: Unusable
   unusable_unattributable: Unusable
+  unusable_garbage: Unusable
   constants: { quarantine: number; tick: number; threshold: number }
+  unreadable_fail_closed: {
+    directSkip?: string
+    postsAfterDirect: number
+    pointer: string
+    stampFresh: boolean
+    requarantined: boolean
+    openaiPosts: number
+    posted: string[]
+    wRefresh: string
+    w2Refresh: string
+  }
+  unknown_history: { missingSkip?: string; malformedSkip?: string; openaiPosts: number; posted: string[] }
   no_requarantine_loop: {
     pointerAfterFirst: string
     firstStampFresh: boolean
@@ -784,20 +858,49 @@ test("KA22:槽位在一次观测之间连换两手(X→Y→Z)—— 中间占位
 // 乙: capture is no longer a pure no-op on an unusable slot — each shape means the occupant was
 // evicted, and stamping nobody is what left it frozen and refreshable. auth.json itself must still be
 // untouched in every shape (an api key the user pasted is theirs, and a missing file stays missing).
-test("KA23:槽位变成 api key / 文件缺失 / 无 openai 条目 / 无法归属 —— 四种形态都算驱逐,被驱逐者进入隔离而非被冻结,且 auth.json 分毫不动", () => {
-  for (const row of [r.unusable_api, r.unusable_missing, r.unusable_no_entry, r.unusable_unattributable]) {
+// All five shapes are evictions and all five quarantine. They differ in ONE respect, and it is the
+// whole point of this round: the first three are knowledge (the file parsed and holds no ChatGPT
+// chain) so the pointer is cleared per INV-O3, while the last two are ignorance so the pointer is
+// PRESERVED — we cannot assert "nobody is using the slot" from a read we could not perform.
+test("KA23:五种不可用槽位形态都算驱逐并进入隔离,auth.json 分毫不动;能确知为空的清空活跃指针,读不到的则保留", () => {
+  for (const row of [r.unusable_api, r.unusable_no_entry, r.unusable_unattributable, r.unusable_missing, r.unusable_garbage]) {
     expect(row.threw).toBe(false)
     expect(row.returnedUndefined).toBe(true)
     expect(row.stampFresh).toBe(true)
     expect(row.posted).toEqual([])
     expect(row.openaiPosts).toBe(0)
     expect(row.uRefresh).toBe("oa-U-r")
-    // INV-O3: no attributable occupant means NO ChatGPT account is active, so the pointer that will
-    // mark a row "使用中" must be cleared rather than left asserting a falsehood. This assertion is
-    // the inversion of the previous round's "left as-is".
-    expect(row.openaiActiveId).toBe("<cleared>")
     expect(row.authUnchanged).toBe(true)
   }
+  for (const row of [r.unusable_api, r.unusable_no_entry, r.unusable_unattributable]) {
+    expect(row.openaiActiveId).toBe("<cleared>")
+  }
+  for (const row of [r.unusable_missing, r.unusable_garbage]) {
+    expect(row.openaiActiveId).toBe("openai:acct-U")
+  }
+})
+
+// The fail-open this round exists to close: "slot unreadable ⇒ every chain is refreshable" inverted
+// INV-O1's premise, and acct-W2 satisfies every other conjunct, so nothing else would have stopped it.
+test("KA26:槽位读不出来 → INV-O1 失败即拒绝 —— 任何账号都不 POST(含一个其它条件全部合格的),活跃指针保留,隔离每次归档都重新施加", () => {
+  expect(r.unreadable_fail_closed.directSkip).toBe("slot-unreadable")
+  expect(r.unreadable_fail_closed.postsAfterDirect).toBe(0)
+  expect(r.unreadable_fail_closed.posted).toEqual([])
+  expect(r.unreadable_fail_closed.openaiPosts).toBe(0)
+  expect(r.unreadable_fail_closed.wRefresh).toBe("oa-W-r")
+  expect(r.unreadable_fail_closed.w2Refresh).toBe("oa-W2-r")
+  expect(r.unreadable_fail_closed.pointer).toBe("openai:acct-W")
+  expect(r.unreadable_fail_closed.stampFresh).toBe(true)
+  expect(r.unreadable_fail_closed.requarantined).toBe(true)
+})
+
+// The second fail-open of the same shape, found by auditing every conjunct for its behaviour on a
+// missing input: `?? 0` read an absent stamp as "infinitely long ago", i.e. never quarantined.
+test("KA27:隔离时间戳缺失或非有限数 → 视为历史未知并拒绝,绝不当成\"无限久以前\"", () => {
+  expect(r.unknown_history.missingSkip).toBe("unknown-history")
+  expect(r.unknown_history.malformedSkip).toBe("unknown-history")
+  expect(r.unknown_history.posted).toEqual([])
+  expect(r.unknown_history.openaiPosts).toBe(0)
 })
 
 // The loop the pointer-clear removes. Its absence is a real behavioural claim, not a tidy-up: while
@@ -861,7 +964,7 @@ test("KA19:结构断言 —— keepalive 只持一把锁,槽位重读 / POST / �
     .join("\n")
   expect((code.match(/withAuthLock/g) ?? []).length).toBe(1)
   const lock = code.indexOf("withAuthLock")
-  expect(code.indexOf("readAuthOpenai()")).toBeGreaterThan(lock)
+  expect(code.indexOf("readOpenaiSlotState()")).toBeGreaterThan(lock)
   expect(code.indexOf("refreshOpenaiToken(")).toBeGreaterThan(lock)
   expect(code.indexOf("await saveAccounts(")).toBeGreaterThan(code.indexOf("refreshOpenaiToken("))
   expect(code).not.toContain("openaiActiveId")
