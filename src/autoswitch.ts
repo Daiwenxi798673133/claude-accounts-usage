@@ -333,9 +333,28 @@ export function installAutoSwitch(api: TuiPluginApi): AutoSwitchController {
     return undefined
   }
 
-  function isAnthropicSession(sessionID: string): boolean {
+  function sessionProvider(sessionID: string): "anthropic" | "other" | "unknown" {
     const assistant = lastAssistant(sessionID)
-    return !assistant || assistant.providerID === "anthropic"
+    if (!assistant) return "unknown"
+    return assistant.providerID === "anthropic" ? "anthropic" : "other"
+  }
+
+  // The two consumers below need OPPOSITE defaults for an unknown provider, because the
+  // unsafe direction is opposite for each.
+
+  // INV-1 side: a turn that has not emitted its assistant message yet may still be a live
+  // anthropic turn, so it must read as running — otherwise the active-token self-refresh
+  // could fire mid-flight and race ex-machina for the one-shot refresh token.
+  function mayBeAnthropicSession(sessionID: string): boolean {
+    return sessionProvider(sessionID) !== "other"
+  }
+
+  // Switch side: an unknown provider must NOT switch. Beyond misfiring on another
+  // provider's 429, the switch is provably useless here — latestTurn() needs an assistant
+  // message, so repromptFailedTurn falls through to the manual-resend toast after we have
+  // already burned the outgoing account into cooldown.
+  function isConfirmedAnthropicSession(sessionID: string): boolean {
+    return sessionProvider(sessionID) === "anthropic"
   }
 
   function pickNext(file: AccountsFile, tried: Set<string>, activeId?: string): StoredAccount | undefined {
@@ -539,7 +558,7 @@ export function installAutoSwitch(api: TuiPluginApi): AutoSwitchController {
       message: status?.type === "retry" ? status.message : undefined,
     })
     const sid = event.properties.sessionID
-    if (isAnthropicSession(sid)) {
+    if (mayBeAnthropicSession(sid)) {
       knownAnthropicSessions.add(sid)
       if (status?.type === "idle") runningSessions.delete(sid)
       else if (status?.type) runningSessions.add(sid)
@@ -547,7 +566,7 @@ export function installAutoSwitch(api: TuiPluginApi): AutoSwitchController {
     if (status?.type !== "retry" || !ENABLED || !dedup(event.id)) return
     const error: RetryErrorLike = { message: status.message }
     const matched = isUsageLimit(error)
-    const anthropic = isAnthropicSession(event.properties.sessionID)
+    const anthropic = isConfirmedAnthropicSession(event.properties.sessionID)
     log.debug("autoswitch:status-decision", { matched, anthropic })
     if (!matched || !anthropic) return
     await handleLimit(event.properties.sessionID, error, "retry")
@@ -566,7 +585,7 @@ export function installAutoSwitch(api: TuiPluginApi): AutoSwitchController {
     if (sessionID) runningSessions.delete(sessionID)
     if (!ENABLED || !dedup(event.id) || !sessionID) return
     const matched = !!error && isUsageLimit(error)
-    const anthropic = isAnthropicSession(sessionID)
+    const anthropic = isConfirmedAnthropicSession(sessionID)
     log.debug("autoswitch:error-decision", { matched, anthropic })
     if (!matched || !anthropic) return
     await handleLimit(sessionID, error, "error")

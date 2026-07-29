@@ -39,13 +39,14 @@ const { installAutoSwitch } = await import("./autoswitch.ts")
 type Toast = { variant?: string; message: string }
 type Handler = (event: { id: string; properties: Record<string, unknown> }) => void
 
-function setup(failedParts: unknown[]) {
+// `messages` override models sessions whose provider is not a confirmed anthropic one.
+function setup(failedParts: unknown[], opts: { messages?: Array<Record<string, unknown>> } = {}) {
   const handlers = new Map<string, Handler>()
   const toasts: Toast[] = []
   const calls = { abort: 0, revert: [] as unknown[], promptAsync: [] as unknown[] }
   // Persisted cooldown snapshot (id → until). The recovery-timing observable that replaced the removed popup.
   const kv: { snapshot: Record<string, number> } = { snapshot: {} }
-  const messages = [
+  const messages = opts.messages ?? [
     { id: "u1", role: "user", parentID: undefined },
     { id: "a1", role: "assistant", parentID: "u1", providerID: "anthropic", modelID: "claude-x", agent: "build", error: undefined },
   ]
@@ -1063,6 +1064,58 @@ test("T5-c:doSwitch 撞限 → switchToAccount(下一个账号 acc2),接线继�
 
 test("T5-d:INV-1 冷启动 — 无任何已观测会话 → isSessionRunning true(未知⇒running,绝不 false)", async () => {
   const { controller } = setup([{ type: "tool", tool: "read", state: { status: "completed" } }])
+  expect(controller.isSessionRunning()).toBe(true)
+  controller.dispose()
+})
+
+const userOnlyTurn = () => [{ id: "u1", role: "user", parentID: undefined }]
+const openaiTurn = () => [
+  { id: "u1", role: "user", parentID: undefined },
+  { id: "a1", role: "assistant", parentID: "u1", providerID: "openai", modelID: "gpt-x", agent: "build", error: undefined },
+]
+
+test("P1:provider 未知(尚无 assistant 消息)+ retry 限流文案 → 不切号", async () => {
+  switchCalls.length = 0
+  const { handlers, calls, controller } = setup([], { messages: userOnlyTurn() })
+  fireRetry(handlers, "evt-P1-unknown-retry")
+  await flush(() => switchCalls.length > 0)
+  expect(switchCalls.length).toBe(0)
+  expect(calls.promptAsync.length).toBe(0)
+  controller.dispose()
+})
+
+test("P2:provider 未知(尚无 assistant 消息)+ 裸 429 error → 不切号", async () => {
+  switchCalls.length = 0
+  const { handlers, calls, controller } = setup([], { messages: userOnlyTurn() })
+  fireError(handlers, {}, "s1", "evt-P2-unknown-429")
+  await flush(() => switchCalls.length > 0)
+  expect(switchCalls.length).toBe(0)
+  expect(calls.promptAsync.length).toBe(0)
+  controller.dispose()
+})
+
+test("P3:回归锁 — assistant 为 openai + 裸 429 → 不切号", async () => {
+  switchCalls.length = 0
+  const { handlers, calls, controller } = setup([], { messages: openaiTurn() })
+  fireError(handlers, {}, "s1", "evt-P3-openai-429")
+  await flush(() => switchCalls.length > 0)
+  expect(switchCalls.length).toBe(0)
+  expect(calls.promptAsync.length).toBe(0)
+  controller.dispose()
+})
+
+// Guards the running-state bookkeeping against an over-eager fix: the switch gate must
+// tighten to "confirmed anthropic" WITHOUT the INV-1 side dropping unknown sessions,
+// or the active-token self-refresh could fire mid-turn and race ex-machina.
+test("P4:INV-1 守卫 — 已知会话转空闲后,provider 未知的新会话转 busy 仍算 running", async () => {
+  const { handlers, controller } = setupSessions({
+    s1: { assistantSteps: [[{ type: "tool", tool: "read", state: { status: "completed" } }]] },
+    s2: { assistantSteps: [] },
+  })
+  fireStatus(handlers, "busy", "s1")
+  fireStatus(handlers, "idle", "s1")
+  expect(controller.isSessionRunning()).toBe(false)
+  fireStatus(handlers, "busy", "s2")
   expect(controller.isSessionRunning()).toBe(true)
   controller.dispose()
 })
