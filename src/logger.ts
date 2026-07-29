@@ -64,7 +64,7 @@ export function redactHeaders(headers?: Record<string, string>): string[] {
 export function redactBody(body?: string, max = 300): string {
   if (!body) return ""
   let masked = body
-    .replace(/sk-ant-[A-Za-z0-9_-]+/g, "***")
+    .replace(/sk-[A-Za-z0-9_-]+/g, "***")
     .replace(/Bearer\s+[A-Za-z0-9._-]+/g, "Bearer ***")
     .replace(/eyJ[A-Za-z0-9._-]{10,}/g, "***")
     .replace(
