@@ -45,6 +45,19 @@ export const INACTIVE_REFRESH_THRESHOLD_MS = 30 * 60_000
 // still refreshed with 20+ minutes of validity left.
 export const OPENAI_QUARANTINE_MS = 10 * 60_000
 
+// OpenAI auto-switch ships DARK. It stays false until the `autoswitch:foreign-limit-probe`
+// diagnostic confirms that a ChatGPT limit payload (429 + body error.type=usage_limit_reached,
+// or the x-codex-* reset headers) actually REACHES a TUI plugin: `session.status` delivers only a
+// bare message string, so the signature documented in openai/codex may be unreachable from here
+// and the whole feature would be dead code built on a guess.
+// While false, DETECTION and its decision logging still run (autoswitch.ts decideLimit) — that is
+// precisely how the confirmation will arrive — and only the switch/continue ACTION is suppressed.
+// DO NOT flip this to true on its own: handleLimit's tail (doSwitch → switchToAccount, the
+// cooldown book, stalledSessions, announceRecovery) is still ANTHROPIC-only, so a true here would
+// cool and switch the WRONG account. Wire that tail per-provider first.
+// Anthropic auto-switch is unaffected by this flag and remains always-on.
+export const OPENAI_AUTOSWITCH_ENABLED = false
+
 // Active account is expired + an anthropic session is running: instead of racing
 // ex-machina to refresh, poll auth.json every ACTIVE_WAIT_POLL_MS until ex-machina
 // writes a fresh token, giving up after ACTIVE_WAIT_TIMEOUT_MS (then show cached).

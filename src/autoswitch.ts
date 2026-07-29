@@ -1,12 +1,22 @@
 import type { TuiPluginApi } from "@opencode-ai/plugin/tui"
-import { accountsOf, loadAccounts, readActiveId, type AccountsFile, type StoredAccount } from "./accounts.ts"
+import { accountsOf, loadAccounts, readActiveId, type AccountsFile, type ProviderId, type StoredAccount } from "./accounts.ts"
+import { OPENAI_AUTOSWITCH_ENABLED } from "./constants.ts"
 import { log, redactHeaders, redactBody, diagnosticHeaders } from "./logger.ts"
 import { openExhaustedAlert } from "./dialogs.tsx"
+import { latestMaxedReset, PROVIDER_IDS, PROVIDERS, scoreWindows, toProviderId, type RetryErrorLike } from "./providers.ts"
 import { latestTurn } from "./turn.ts"
 import { decideRedo, type PartLike } from "./continuation.ts"
 import { collectAllUsage, switchToAccount, type AccountUsage, type UsageResponse } from "./usage.ts"
 
 const ENABLED = true
+
+// Per-provider ACTION gate — separate from detection, which always runs (see decideLimit).
+// A table so adding a ProviderId is a compile error until someone decides, out loud, whether its
+// limits may drive a real switch.
+const ACTION_ENABLED: Record<ProviderId, boolean> = {
+  anthropic: true,
+  openai: OPENAI_AUTOSWITCH_ENABLED,
+}
 const USAGE_CACHE_TTL_MS = 10 * 60_000
 const RECENT_SWITCH_GUARD_MS = 4_000
 const IDLE_WAIT_TIMEOUT_MS = 8_000
@@ -18,65 +28,10 @@ type StateMessage = ReturnType<TuiPluginApi["state"]["session"]["messages"]>[num
 type AssistantMsg = Extract<StateMessage, { role: "assistant" }>
 type PromptParts = NonNullable<Parameters<TuiPluginApi["client"]["session"]["promptAsync"]>[0]["parts"]>
 
-type RetryErrorLike = {
-  statusCode?: number
-  responseHeaders?: Record<string, string>
-  responseBody?: string
-  message?: string
-}
-
 export type AutoSwitchController = {
   dispose: () => void
   setUsageCache: (results: AccountUsage[]) => void
   isSessionRunning: () => boolean
-}
-
-function lowerKeys(headers?: Record<string, string>): Record<string, string> {
-  const out: Record<string, string> = {}
-  if (headers) for (const [key, value] of Object.entries(headers)) out[key.toLowerCase()] = value
-  return out
-}
-
-function safeJson(body?: string): { error?: { type?: unknown; message?: unknown } } | undefined {
-  if (!body) return undefined
-  try {
-    const value = JSON.parse(body)
-    return typeof value === "object" && value !== null ? (value as { error?: { type?: unknown; message?: unknown } }) : undefined
-  } catch {
-    return undefined
-  }
-}
-
-// Detects a Claude Pro/Max rate-limit / quota rejection so we can switch accounts.
-// 529 overloads are excluded (switching won't help). Anthropic surfaces this through
-// several shapes depending on path (unified headers, JSON body type, or just a message
-// string like "This request would exceed your account's rate limit"), so we match on
-// ANY of: 429 status, rate_limit_error type, or rate-limit message text — the message
-// regex is the one maintenance point as Anthropic's wording may drift.
-function isUsageLimit(error?: RetryErrorLike): boolean {
-  if (!error) return false
-  const body = error.responseBody ?? ""
-  if (/overloaded_error/i.test(body)) return false
-  const headers = lowerKeys(error.responseHeaders)
-  const unifiedRejected = Object.entries(headers).some(
-    ([key, value]) =>
-      key.startsWith("anthropic-ratelimit-unified") && key.endsWith("status") && String(value).toLowerCase().includes("rejected"),
-  )
-  if (unifiedRejected) return true
-  const parsed = safeJson(body)?.error
-  const type = typeof parsed?.type === "string" ? parsed.type : ""
-  const text = `${typeof parsed?.message === "string" ? parsed.message : ""} ${error.message ?? ""}`.toLowerCase()
-  const rateLimitText = /rate limit|usage limit|limit reached|too many requests|out of (?:usage|quota)|5[- ]?hour|weekly limit|exceed/.test(text)
-  return error.statusCode === 429 || type === "rate_limit_error" || rateLimitText
-}
-
-function parseResetMs(error: RetryErrorLike): number | undefined {
-  const headers = lowerKeys(error.responseHeaders)
-  const reset = Number(headers["anthropic-ratelimit-unified-reset"])
-  if (Number.isFinite(reset) && reset > 0) return reset * 1000
-  const retryAfter = Number(headers["retry-after"])
-  if (Number.isFinite(retryAfter) && retryAfter > 0) return Date.now() + retryAfter * 1000
-  return undefined
 }
 
 function toErrorData(error: unknown): RetryErrorLike | undefined {
@@ -101,15 +56,10 @@ function describeRawError(error: unknown): Record<string, unknown> {
   }
 }
 
+// Candidate ranking reads the ANTHROPIC pool only (pickNext filters via accountsOf), so the
+// normalizer is pinned to that provider here rather than derived from the record.
 function score(usage?: UsageResponse): number {
-  if (!usage) return Number.POSITIVE_INFINITY
-  return Math.max(
-    usage.five_hour?.utilization ?? 0,
-    usage.seven_day?.utilization ?? 0,
-    usage.seven_day_sonnet?.utilization ?? 0,
-    usage.seven_day_opus?.utilization ?? 0,
-    ...(usage.scoped?.map((win) => win.utilization) ?? []),
-  )
+  return scoreWindows(usage ? PROVIDERS.anthropic.normalize(usage) : undefined)
 }
 
 function fmtDuration(ms: number): string {
@@ -240,24 +190,12 @@ export function installAutoSwitch(api: TuiPluginApi): AutoSwitchController {
   // a window at the limit (util >= 100); not-maxed ⇒ undefined (honest unknown). Multiple maxed
   // windows ⇒ the LATEST reset (never clear the cooldown before the last binding window clears).
   function resolveResetMs(error: RetryErrorLike, id?: string): number | undefined {
-    const header = parseResetMs(error)
+    const header = PROVIDERS.anthropic.parseResetMs(error)
     if (header !== undefined) return header
     if (!id) return undefined
     const usage = usageCache.byId.get(id)
     if (!usage) return undefined
-    const now = Date.now()
-    const candidates: { util: number; at: number }[] = []
-    for (const win of [usage.five_hour, usage.seven_day, usage.seven_day_sonnet, usage.seven_day_opus, ...(usage.scoped ?? [])]) {
-      if (!win || win.resets_at === undefined) continue
-      const at = Date.parse(win.resets_at)
-      if (!Number.isFinite(at) || at <= now) continue
-      candidates.push({ util: win.utilization, at })
-    }
-    if (candidates.length === 0) return undefined
-    const maxUtil = Math.max(...candidates.map((c) => c.util))
-    if (maxUtil < 100) return undefined
-    const tied = candidates.filter((c) => c.util >= maxUtil - 0.5)
-    return Math.max(...tied.map((c) => c.at))
+    return latestMaxedReset(PROVIDERS.anthropic.normalize(usage), Date.now())
   }
 
   const stored = api.kv.get<Record<string, number>>(COOLDOWN_KV_KEY, {})
@@ -351,28 +289,56 @@ export function installAutoSwitch(api: TuiPluginApi): AutoSwitchController {
 
   // Turn-scoped on purpose: after a mid-session model switch the previous turn's assistant
   // still sits in history, so a session-wide lookup would keep reporting the old provider.
-  function currentTurnProvider(sessionID: string): "anthropic" | "other" | "unknown" {
+  // "other" = a provider we have no ops for (a third-party model); "unknown" = the turn has not
+  // emitted its assistant message yet, which is NOT the same thing and must stay distinguishable.
+  function currentTurnProvider(sessionID: string): ProviderId | "other" | "unknown" {
     const assistant = latestTurn(api.state.session.messages(sessionID))?.failed
     if (!assistant || assistant.role !== "assistant") return "unknown"
-    return assistant.providerID === "anthropic" ? "anthropic" : "other"
+    return toProviderId(assistant.providerID) ?? "other"
   }
 
   // The two consumers below need OPPOSITE defaults for an unknown provider, because the
-  // unsafe direction is opposite for each.
+  // unsafe direction is opposite for each. Parameterizing them by provider must NOT relax
+  // either default — and note the accounting side is `=== provider || === "unknown"`, never
+  // `!== "other"`: now that a CONFIRMED sibling provider (openai) is representable, `!== "other"`
+  // would count a live ChatGPT turn as an anthropic running session and re-open exactly the
+  // race INV-1 closes from the other direction.
 
   // INV-1 side: a turn that has not emitted its assistant message yet may still be a live
-  // anthropic turn, so it must read as running — otherwise the active-token self-refresh
-  // could fire mid-flight and race ex-machina for the one-shot refresh token.
-  function mayBeAnthropicSession(sessionID: string): boolean {
-    return currentTurnProvider(sessionID) !== "other"
+  // session of this provider, so it must read as running — otherwise the active-token
+  // self-refresh could fire mid-flight and race ex-machina for the one-shot refresh token.
+  function mayBeProviderSession(sessionID: string, provider: ProviderId): boolean {
+    const turn = currentTurnProvider(sessionID)
+    return turn === provider || turn === "unknown"
   }
 
   // Switch side: an unknown provider must NOT switch. Beyond misfiring on another
   // provider's 429, the switch is provably useless here — latestTurn() needs an assistant
   // message, so repromptFailedTurn falls through to the manual-resend toast after we have
   // already burned the outgoing account into cooldown.
-  function isConfirmedAnthropicSession(sessionID: string): boolean {
-    return currentTurnProvider(sessionID) === "anthropic"
+  function isConfirmedProviderSession(sessionID: string, provider: ProviderId): boolean {
+    return currentTurnProvider(sessionID) === provider
+  }
+
+  // Runs the limit detector belonging to the turn's OWN provider and records the verdict.
+  // DETECTION AND LOGGING ARE UNCONDITIONAL, including for a provider whose action is disabled:
+  // whether OpenCode's event layer even delivers a ChatGPT 429 body/headers to a TUI plugin is
+  // UNVERIFIED, and this log (alongside probeForeignLimit's raw sample) is the ONLY channel
+  // through which that will be confirmed. Gating detection on the flag would make the question
+  // permanently unanswerable, so only the returned go-ahead is withheld.
+  // Returns the provider to act for, or undefined. Callers must treat a non-anthropic return as
+  // unreachable while ACTION_ENABLED.openai is false — handleLimit's tail is anthropic-only.
+  function decideLimit(sessionID: string, error: RetryErrorLike, source: "status" | "error"): ProviderId | undefined {
+    const turn = currentTurnProvider(sessionID)
+    // Routed through isConfirmedProviderSession rather than narrowing `turn` directly, so the
+    // switch-side default stays the SINGLE place that decides it: an "unknown" turn is confirmed
+    // for no provider and therefore matches nothing here. Narrowing `turn` inline would leave that
+    // function unreferenced and its invariant untested (P7's mutation would stop biting).
+    const provider = PROVIDER_IDS.find((id) => isConfirmedProviderSession(sessionID, id))
+    const matched = provider !== undefined && PROVIDERS[provider].isUsageLimit(error)
+    const enabled = provider !== undefined && ACTION_ENABLED[provider]
+    log.debug(`autoswitch:${source}-decision`, { matched, turn, enabled })
+    return matched && enabled ? provider : undefined
   }
 
   // Debug-only, no behaviour change. The ChatGPT limit signature documented in openai/codex
@@ -612,7 +578,7 @@ export function installAutoSwitch(api: TuiPluginApi): AutoSwitchController {
       message: status?.type === "retry" ? status.message : undefined,
     })
     const sid = event.properties.sessionID
-    if (mayBeAnthropicSession(sid)) {
+    if (mayBeProviderSession(sid, "anthropic")) {
       knownAnthropicSessions.add(sid)
       if (status?.type === "idle") runningSessions.delete(sid)
       else if (status?.type) runningSessions.add(sid)
@@ -620,10 +586,7 @@ export function installAutoSwitch(api: TuiPluginApi): AutoSwitchController {
     if (status?.type !== "retry" || !ENABLED || !dedup(event.id)) return
     const error: RetryErrorLike = { message: status.message }
     probeForeignLimit(sid, "retry", error)
-    const matched = isUsageLimit(error)
-    const anthropic = isConfirmedAnthropicSession(event.properties.sessionID)
-    log.debug("autoswitch:status-decision", { matched, anthropic })
-    if (!matched || !anthropic) return
+    if (decideLimit(sid, error, "status") === undefined) return
     await handleLimit(event.properties.sessionID, error, "retry")
   }
 
@@ -640,10 +603,10 @@ export function installAutoSwitch(api: TuiPluginApi): AutoSwitchController {
     if (sessionID) runningSessions.delete(sessionID)
     if (!ENABLED || !dedup(event.id) || !sessionID) return
     probeForeignLimit(sessionID, "error", error ?? {}, event.properties.error)
-    const matched = !!error && isUsageLimit(error)
-    const anthropic = isConfirmedAnthropicSession(sessionID)
-    log.debug("autoswitch:error-decision", { matched, anthropic })
-    if (!matched || !anthropic) return
+    // `error ?? {}` so the decision is still logged when the envelope carried no data at all —
+    // that emptiness is itself the diagnostic the probe is looking for.
+    const decided = decideLimit(sessionID, error ?? {}, "error")
+    if (decided === undefined || !error) return
     await handleLimit(sessionID, error, "error")
   }
 

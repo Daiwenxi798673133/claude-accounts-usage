@@ -121,7 +121,7 @@ globalThis.fetch = (async (input, init) => {
 })
 
 const { acquireActiveAccess, collectAllUsage, autoCapture, switchToAccount, refreshToken, retryFlaggedRefresh } = await import(join(SRC, "usage.ts"))
-const { applyToken, loadAccounts, saveAccounts, upsertAccount, providerOf, accountsOf, activeIdOf, setActiveIdOf } = await import(join(SRC, "accounts.ts"))
+const { applyToken, loadAccounts, saveAccounts, upsertAccount, providerOf, accountsOf, activeIdOf, setActiveIdOf, setActiveId, removeAccount } = await import(join(SRC, "accounts.ts"))
 let keeper
 try { keeper = await import(join(SRC, "keeper.ts")) } catch { keeper = { keeperTick: async () => {}, onAuthJsonChanged: async () => {} } }
 const reset = (mode) => { posts = 0; usageFetches = 0; profileFetches = 0; refreshMode = mode; rotated = { access_token: "", refresh_token: "", expires_in: 3600 }; usageBody = {}; lastRefreshInput = undefined; refreshInputs.length = 0; slowMs = 50; stealTarget = undefined; profileUuid = "u1" }
@@ -656,6 +656,85 @@ writeAccounts({ version: 1, activeId: "cxA", openaiActiveId: "openai:acct-X", ac
   }
 }
 
+// ---- INV-P1 backfill: the three guards that landed without tests. Each fixture also runs an
+// IN-PROVIDER control call, so a "zero network requests" assertion cannot pass merely because
+// nothing in the fixture could ever have issued one.
+reset("ok"); writeAuth(oauth("rfA-auth-a", "rfA-auth-r", future()))
+writeAccounts({ version: 1, activeId: "rfA", openaiActiveId: "openai:acct-R", accounts: [
+  { id: "rfA", label: "RFA", refresh: "rfA-r", access: "rfA-a", expires: future() },
+  oaRec("acct-R", "oR-r", past()),
+] })
+{
+  // Flag the ChatGPT record needsReauth: that is EXACTLY the row whose "press enter to retry"
+  // escape hatch retryFlaggedRefresh is, so a provider-blind version would POST oR-r to
+  // Anthropic's TOKEN_URL and let the resulting 400 brand a healthy account dead.
+  const seeded = readAccounts()
+  seeded.accounts.find((a) => a.id === "openai:acct-R").needsReauth = true
+  writeAccounts(seeded)
+  let threw = false
+  let msg
+  try { await retryFlaggedRefresh("openai:acct-R") } catch (e) { threw = true; msg = e?.message }
+  const postsAfterRefusal = posts
+  const inputsAfterRefusal = [...refreshInputs]
+  const after = readAccounts().accounts.find((a) => a.id === "openai:acct-R")
+  let explicitThrew = false
+  try { await retryFlaggedRefresh("rfA") } catch { explicitThrew = true }
+  results.retry_provider = {
+    threw, msg,
+    posts: postsAfterRefusal,
+    refreshInputs: inputsAfterRefusal,
+    postsAfterControl: posts,
+    controlInput: refreshInputs[refreshInputs.length - 1],
+    openaiRefresh: after?.refresh,
+    stillFlagged: after?.needsReauth === true,
+    explicitThrew,
+  }
+}
+
+reset("ok")
+writeAccounts({ version: 1, activeId: "saA", openaiActiveId: "openai:acct-S", accounts: [
+  { id: "saA", label: "SAA", refresh: "saA-r" },
+  { id: "saB", label: "SAB", refresh: "saB-r" },
+  oaRec("acct-S", "oS-r", future()),
+] })
+{
+  const ptr = () => ({ activeId: readAccounts().activeId, openaiActiveId: readAccounts().openaiActiveId })
+  await setActiveId("openai:acct-S")
+  const afterWrong = ptr()
+  await setActiveId("nope-missing")
+  const afterMissing = ptr()
+  await setActiveId("saB")
+  const afterOk = ptr()
+  results.set_active_provider = { afterWrong, afterMissing, afterOk, posts }
+}
+
+reset("ok")
+writeAccounts({ version: 1, activeId: "rmA", openaiActiveId: "openai:acct-M", accounts: [
+  { id: "rmA", label: "RMA", refresh: "rmA-r" },
+  oaRec("acct-M", "oM-r", future()),
+] })
+{
+  const snap = () => { const f = readAccounts(); return { activeId: f.activeId ?? null, openaiActiveId: f.openaiActiveId ?? null, ids: f.accounts.map((a) => a.id) } }
+  const removedOpenai = await removeAccount("openai:acct-M")
+  const afterOpenai = snap()
+  const removedAnthropic = await removeAccount("rmA")
+  const afterAnthropic = snap()
+  // A pointer naming a DIFFERENT record must SURVIVE the delete, or the guard is just
+  // "always blank both pointers".
+  writeAccounts({ version: 1, activeId: "keepA", openaiActiveId: "openai:acct-K", accounts: [
+    { id: "keepA", label: "KA", refresh: "keepA-r" },
+    { id: "dropA", label: "DA", refresh: "dropA-r" },
+    oaRec("acct-K", "oK-r", future()),
+  ] })
+  await removeAccount("dropA")
+  const afterOther = snap()
+  results.remove_pointers = {
+    removedOpenaiId: removedOpenai?.id ?? null,
+    removedAnthropicId: removedAnthropic?.id ?? null,
+    afterOpenai, afterAnthropic, afterOther,
+  }
+}
+
 writeFileSync(OUT, JSON.stringify(results))
 test("acquireActiveAccess scenarios executed", () => {})
 `
@@ -756,6 +835,27 @@ type Results = {
   prov_legacy: ProvLegacyRow; prov_mixed: ProvMixedRow; prov_empty: ProvEmptyRow
   prov_active: ProvActiveRow; prov_upsert: ProvUpsertRow
   sw_provider: SwProviderRow; collect_openai: CollectOpenaiRow
+  retry_provider: RetryProviderRow; set_active_provider: SetActiveProviderRow; remove_pointers: RemovePointersRow
+}
+type RetryProviderRow = {
+  threw: boolean
+  msg?: string
+  posts: number
+  refreshInputs: string[]
+  postsAfterControl: number
+  controlInput?: string
+  openaiRefresh?: string
+  stillFlagged: boolean
+  explicitThrew: boolean
+}
+type SetActiveProviderRow = { afterWrong: ProvActiveIds; afterMissing: ProvActiveIds; afterOk: ProvActiveIds; posts: number }
+type PointerSnap = { activeId: string | null; openaiActiveId: string | null; ids: string[] }
+type RemovePointersRow = {
+  removedOpenaiId: string | null
+  removedAnthropicId: string | null
+  afterOpenai: PointerSnap
+  afterAnthropic: PointerSnap
+  afterOther: PointerSnap
 }
 type ProvLegacyRow = {
   providers: string[]
@@ -1472,4 +1572,38 @@ test("X6:collectAllUsage 对 ChatGPT 记录零网络请求 —— 不刷 token�
   expect(r.collect_openai.usageFetches).toBe(2)
   expect(r.collect_openai.openaiRefresh).toBe("oX-r")
   expect(r.collect_openai.openaiFlagged).toBe(false)
+})
+
+// X5's twin on the OTHER path that POSTs to Anthropic's TOKEN_URL. The request count is the
+// load-bearing assertion; `postsAfterControl` proves the counter was live, so posts===0 above
+// means "refused", not "the stub could never have fired".
+test("X7:retryFlaggedRefresh 收到 ChatGPT 账号 id → 抛错,零 TOKEN_URL 请求,该记录的 token 与 needsReauth 都不变", () => {
+  expect(r.retry_provider.threw).toBe(true)
+  expect(r.retry_provider.msg).toBe("该账号与目标 provider 不一致,拒绝用 Claude 端点刷新")
+  expect(r.retry_provider.posts).toBe(0)
+  expect(r.retry_provider.refreshInputs).toEqual([])
+  expect(r.retry_provider.openaiRefresh).toBe("oR-r")
+  expect(r.retry_provider.stillFlagged).toBe(true)
+  // 同 provider 的对照调用照旧发出请求(守卫只拦跨 provider),同时证明计数器本来就是活的。
+  expect(r.retry_provider.explicitThrew).toBe(false)
+  expect(r.retry_provider.postsAfterControl).toBe(1)
+  expect(r.retry_provider.controlInput).toBe("rfA-r")
+})
+
+test("X8:setActiveId 拒绝非 anthropic 的 id —— activeId 与 openaiActiveId 双指针都不动", () => {
+  expect(r.set_active_provider.afterWrong).toEqual({ activeId: "saA", openaiActiveId: "openai:acct-S" })
+  // 未知 id 走的是另一条早退分支,同样不得改动任何指针。
+  expect(r.set_active_provider.afterMissing).toEqual({ activeId: "saA", openaiActiveId: "openai:acct-S" })
+  // 合法的 anthropic id 照旧生效,且不碰 openai 指针 —— 否则这条守卫就退化成"什么都不做"。
+  expect(r.set_active_provider.afterOk).toEqual({ activeId: "saB", openaiActiveId: "openai:acct-S" })
+  expect(r.set_active_provider.posts).toBe(0)
+})
+
+test("X9:removeAccount 删掉指针指向的记录时清空该指针 —— openai 与 anthropic 两侧对称,且不误清指向别人的指针", () => {
+  expect(r.remove_pointers.removedOpenaiId).toBe("openai:acct-M")
+  expect(r.remove_pointers.afterOpenai).toEqual({ activeId: "rmA", openaiActiveId: null, ids: ["rmA"] })
+  expect(r.remove_pointers.removedAnthropicId).toBe("rmA")
+  expect(r.remove_pointers.afterAnthropic).toEqual({ activeId: null, openaiActiveId: null, ids: [] })
+  // 删的是没有任何指针指向的记录 → 两个指针都必须原样保留。
+  expect(r.remove_pointers.afterOther).toEqual({ activeId: "keepA", openaiActiveId: "openai:acct-K", ids: ["keepA", "openai:acct-K"] })
 })

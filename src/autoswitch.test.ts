@@ -47,6 +47,36 @@ mock.module("./dialogs.tsx", () => ({
 }))
 
 const { installAutoSwitch } = await import("./autoswitch.ts")
+// Real logger (never stubbed in this file). The decision log is the ONLY observable proving
+// detection still runs for a provider whose ACTION is dark, so D2 reads it directly.
+const { initLogger } = await import("./logger.ts")
+
+type LogEntry = { message?: string; extra?: Record<string, unknown> }
+
+// initLogger's client is a module global and log.debug additionally requires
+// CLAUDE_AUTOSWITCH_DEBUG, so both are installed per-test and restored in a finally.
+function captureLogs(): { entries: LogEntry[]; decisions: () => Array<Record<string, unknown> | undefined>; restore: () => void } {
+  const entries: LogEntry[] = []
+  const had = process.env.CLAUDE_AUTOSWITCH_DEBUG
+  process.env.CLAUDE_AUTOSWITCH_DEBUG = "1"
+  initLogger({
+    app: {
+      log: (payload: LogEntry) => {
+        entries.push(payload)
+        return Promise.resolve()
+      },
+    },
+  })
+  return {
+    entries,
+    decisions: () => entries.filter((entry) => entry.message?.includes("-decision")).map((entry) => entry.extra),
+    restore: () => {
+      initLogger(undefined)
+      if (had === undefined) delete process.env.CLAUDE_AUTOSWITCH_DEBUG
+      else process.env.CLAUDE_AUTOSWITCH_DEBUG = had
+    },
+  }
+}
 
 type Toast = { variant?: string; message: string }
 type Handler = (event: { id: string; properties: Record<string, unknown> }) => void
@@ -284,7 +314,10 @@ function setupMultiStep(lastAssistantParts: unknown[]) {
   return setupMultiStepParts([{ type: "tool", tool: "read", state: { status: "completed" } }], lastAssistantParts)
 }
 
-type SessionSpec = { userParts?: unknown[]; assistantSteps: unknown[][] }
+// `providerID` is optional and defaults to "anthropic", so every pre-existing spec is unchanged;
+// P8 needs two sessions under DIFFERENT providers in one controller, which the single shared
+// `messages` array of setup() cannot express.
+type SessionSpec = { userParts?: unknown[]; assistantSteps: unknown[][]; providerID?: string }
 const defaultUserParts = (): unknown[] => [{ type: "text", text: "hello", synthetic: false, ignored: false }]
 
 // Per-session message/part registry so one controller can host several sessionIDs at once (C7),
@@ -294,6 +327,7 @@ function setupSessions(specs: Record<string, SessionSpec>) {
   const toasts: Toast[] = []
   const calls = { abort: 0, revert: [] as unknown[], promptAsync: [] as unknown[] }
   const sessionMessages = new Map<string, Array<Record<string, unknown>>>()
+  const sessionProvider = new Map<string, string>()
   const parts: Record<string, unknown[]> = {}
   const stepCount: Record<string, number> = {}
 
@@ -301,9 +335,15 @@ function setupSessions(specs: Record<string, SessionSpec>) {
     const n = (stepCount[sessionID] = (stepCount[sessionID] ?? 0) + 1)
     const id = `${sessionID}-a${n}`
     parts[id] = stepParts
-    sessionMessages
-      .get(sessionID)
-      ?.push({ id, role: "assistant", parentID: `${sessionID}-u`, providerID: "anthropic", modelID: "claude-x", agent: "build", error: undefined })
+    sessionMessages.get(sessionID)?.push({
+      id,
+      role: "assistant",
+      parentID: `${sessionID}-u`,
+      providerID: sessionProvider.get(sessionID) ?? "anthropic",
+      modelID: "claude-x",
+      agent: "build",
+      error: undefined,
+    })
     return id
   }
 
@@ -311,6 +351,7 @@ function setupSessions(specs: Record<string, SessionSpec>) {
     const userId = `${sessionID}-u`
     parts[userId] = spec.userParts ?? defaultUserParts()
     sessionMessages.set(sessionID, [{ id: userId, role: "user", parentID: undefined }])
+    if (spec.providerID) sessionProvider.set(sessionID, spec.providerID)
     for (const stepParts of spec.assistantSteps) pushAssistant(sessionID, stepParts)
   }
 
@@ -1090,6 +1131,13 @@ const openaiTurn = () => [
   { id: "u1", role: "user", parentID: undefined },
   { id: "a1", role: "assistant", parentID: "u1", providerID: "openai", modelID: "gpt-x", agent: "build", error: undefined },
 ]
+// A provider we own NO ops for — must read as "other", which is NOT the same as "unknown".
+const foreignTurn = () => [
+  { id: "u1", role: "user", parentID: undefined },
+  { id: "a1", role: "assistant", parentID: "u1", providerID: "google", modelID: "gemini-x", agent: "build", error: undefined },
+]
+// The exact ChatGPT quota signature the strict openai detector demands (429 + this body type).
+const openaiLimitBody = JSON.stringify({ error: { type: "usage_limit_reached", message: "You've hit your usage limit." } })
 
 test("P1:provider 未知(尚无 assistant 消息)+ retry 限流文案 → 不切号", async () => {
   switchCalls.length = 0
@@ -1153,6 +1201,66 @@ test("P4:INV-1 守卫 — 已知会话转空闲后,provider 未知的新会话�
   expect(controller.isSessionRunning()).toBe(false)
   fireStatus(handlers, "busy", "s2")
   expect(controller.isSessionRunning()).toBe(true)
+  controller.dispose()
+})
+
+test("P6:currentTurnProvider 四值 —— Claude 回合判 anthropic、ChatGPT 回合判 openai、第三方 provider 判 other、尚无 assistant 判 unknown", async () => {
+  const cap = captureLogs()
+  try {
+    const cases: Array<[Array<Record<string, unknown>> | undefined, string]> = [
+      [undefined, "anthropic"],
+      [openaiTurn(), "openai"],
+      [foreignTurn(), "other"],
+      [userOnlyTurn(), "unknown"],
+    ]
+    for (const [messages, expected] of cases) {
+      switchCalls.length = 0
+      cap.entries.length = 0
+      const { handlers, controller } = setup([], messages ? { messages } : {})
+      fireError(handlers, {}, "s1", `evt-P6-${expected}`, { statusCode: 429 })
+      await flush(() => cap.decisions().length > 0)
+      expect(cap.decisions()[0]?.turn).toBe(expected)
+      controller.dispose()
+    }
+  } finally {
+    cap.restore()
+    switchCalls.length = 0
+  }
+})
+
+// The merge-guard for the two OPPOSITE unknown-defaults, in ONE test: an unknown-provider session
+// must read as running (INV-1 side) AND must refuse to switch (switch side). Unifying the two
+// functions in either direction turns exactly one of these two assertions red.
+test("P7:反向默认回归锁 —— 同一个 provider 未知的会话:记账侧算 running(true),切号侧拒绝切号(零 switch)", async () => {
+  switchCalls.length = 0
+  const { handlers, calls, controller } = setup([], { messages: userOnlyTurn() })
+  fireStatus(handlers, "busy", "s1")
+  expect(controller.isSessionRunning()).toBe(true)
+
+  fireRetry(handlers, "evt-P7-unknown-retry")
+  await flush(() => switchCalls.length > 0)
+  expect(switchCalls.length).toBe(0)
+  expect(calls.promptAsync.length).toBe(0)
+
+  // 转 idle 后必须能落回 false —— 这才证明未知会话真的被记进了 anthropic 记账集合,
+  // 而不是靠"一个会话都没观测到"的冷启动兜底才返回 true。
+  fireStatus(handlers, "idle", "s1")
+  expect(controller.isSessionRunning()).toBe(false)
+  controller.dispose()
+})
+
+test("P8:确认为 openai 的会话不算 anthropic running —— 记账侧的判据是 `=== provider || === unknown`,不是 `!== other`", async () => {
+  const { handlers, controller } = setupSessions({
+    s1: { assistantSteps: [[{ type: "tool", tool: "read", state: { status: "completed" } }]] },
+    s2: { assistantSteps: [[{ type: "text", text: "hi" }]], providerID: "openai" },
+  })
+  fireStatus(handlers, "busy", "s1")
+  fireStatus(handlers, "idle", "s1")
+  expect(controller.isSessionRunning()).toBe(false)
+
+  // 与 P4 同一位置:那里 s2 是"未知 provider"⇒ 算 running;这里 s2 已确认是 ChatGPT ⇒ 不算。
+  fireStatus(handlers, "busy", "s2")
+  expect(controller.isSessionRunning()).toBe(false)
   controller.dispose()
 })
 
@@ -1271,5 +1379,58 @@ test("X4:standDown 的恢复倒计时只看 anthropic 记录的冷却,ChatGPT �
     controller.dispose()
   } finally {
     accountsOverride = undefined
+  }
+})
+
+// ---- OPENAI_AUTOSWITCH_ENABLED = false:检测与决策日志照旧,动作被压制 ----
+
+test("D1:暗开关关闭 —— 完全命中的 ChatGPT 限流(429 + usage_limit_reached + x-codex reset)零切号、零续接、零耗尽弹窗", async () => {
+  switchCalls.length = 0
+  dialogCalls.exhausted.length = 0
+  const { handlers, calls, controller } = setup([{ type: "text", text: "写了一半" }], { messages: openaiTurn() })
+  fireError(handlers, { "x-codex-primary-reset-at": "1787903707" }, "s1", "evt-D1-openai-limit", {
+    statusCode: 429,
+    responseBody: openaiLimitBody,
+  })
+  await flush(() => switchCalls.length > 0)
+
+  expect(switchCalls.length).toBe(0)
+  expect(calls.promptAsync.length).toBe(0)
+  expect(calls.abort).toBe(0)
+  expect(dialogCalls.exhausted.length).toBe(0)
+  controller.dispose()
+})
+
+// 压制的是 ACTION,不是 DETECTION。这条日志正是"ChatGPT 限流载荷到底能不能送达 TUI 插件"的确认通道:
+// 谁把 enabled 判断提到检测之前当作优化,这条就红。
+test("D2:暗开关关闭但检测照旧运行 —— 决策日志仍记下 matched:true / turn:openai / enabled:false", async () => {
+  switchCalls.length = 0
+  const cap = captureLogs()
+  try {
+    const { handlers, controller } = setup([{ type: "text", text: "写了一半" }], { messages: openaiTurn() })
+    fireError(handlers, {}, "s1", "evt-D2-openai-detect", { statusCode: 429, responseBody: openaiLimitBody })
+    await flush(() => cap.decisions().length > 0)
+
+    expect(cap.decisions()[0]).toEqual({ matched: true, turn: "openai", enabled: false })
+    expect(switchCalls.length).toBe(0)
+    controller.dispose()
+  } finally {
+    cap.restore()
+  }
+})
+
+test("D3:暗开关关闭时 Claude 自动切号完全不受影响 —— anthropic 侧照旧切号并续接", async () => {
+  switchCalls.length = 0
+  const cap = captureLogs()
+  try {
+    const { handlers, calls, controller } = setup([{ type: "tool", tool: "read", state: { status: "completed" } }])
+    fireError(handlers, {}, "s1", "evt-D3-anthropic-limit", { statusCode: 429 })
+    await flush(() => calls.promptAsync.length > 0)
+
+    expect(switchCalls).toContain("acc2")
+    expect(cap.decisions()[0]).toEqual({ matched: true, turn: "anthropic", enabled: true })
+    controller.dispose()
+  } finally {
+    cap.restore()
   }
 })
