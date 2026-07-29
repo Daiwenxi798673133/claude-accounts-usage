@@ -1,0 +1,177 @@
+import {
+  applyToken,
+  atomicWriteJson,
+  getAuthJsonPath,
+  loadAccounts,
+  providerOf,
+  readAuthOpenai,
+  readJson,
+  saveAccounts,
+  setActiveIdOf,
+  withAuthLock,
+  type AccountsFile,
+  type AuthToken,
+  type OpenaiOauth,
+  type StoredAccount,
+} from "./accounts.ts"
+import { log } from "./logger.ts"
+
+// THE OPENAI SLOT PROTOCOL. auth.json's `openai` entry (the "slot") has TWO independent
+// writers:
+//   - codex, OpenCode's own built-in plugin: refreshes LAZILY inside its per-request fetch
+//     wrapper, ONLY for whatever account currently occupies the slot, and writes back through
+//     OpenCode's API — it does NOT take our file lock.
+//   - us.
+// OpenAI refresh tokens ROTATE on use and the server answers `refresh_token_reused` for a
+// replayed one, which revokes the WHOLE token family: the account is then permanently dead
+// and the user must re-login. Safety therefore does NOT come from our lock (codex ignores
+// it); it comes from one structural fact — CODEX ONLY EVER TOUCHES THE SLOT OCCUPANT.
+//
+// INV-O1 (mutual exclusion): we never refresh a chain codex might also refresh. Enforced in
+//   wave 2b via OPENAI_QUARANTINE_MS measured from `lastActiveAt`, which absorbOpenaiSlot
+//   below is responsible for stamping — get that stamp wrong and 2b's exclusion is void.
+// INV-O2 (the tip is never destroyed): any write that overwrites the slot MUST, inside the
+//   same lock and beforehand, capture the entry currently in the slot into the store keyed by
+//   slot.accountId. A rotated token is only ever superseded, never dropped.
+// INV-O3 (adopt, never re-assert): when the slot's occupant disagrees with our
+//   `openaiActiveId`, THE SLOT IS THE TRUTH — capture it and move `openaiActiveId` to match.
+//   Never rewrite what we merely believed was active back into the slot; blindly re-asserting
+//   stale bookkeeping is the exact failure mode that bricked accounts in farion1231/cc-switch.
+
+// Namespaces the store id so a captured ChatGPT account can never collide with the Anthropic
+// profile uuid an anthropic record uses as its own id.
+const OPENAI_ID_PREFIX = "openai:"
+
+type OpenaiSlotToken = AuthToken & { accountId: string }
+
+// In-memory upsert of the slot occupant into the store. Locates the record by
+// slot.accountId, NOT by openaiActiveId: OpenAI's auth entry carries its own account
+// identity, which is strictly better than the anthropic path (that one needs a network
+// profile call to identify the chain, and mis-attributes it whenever auth.json drifted out of
+// band). Returns undefined when the slot cannot be attributed at all — such an entry is
+// unstorable, and therefore also unoverwritable (see commitSlot).
+// Deliberately does NOT touch openaiActiveId: INV-O3's adoption belongs to captureInLock
+// only, because commitSlot absorbs an occupant it is EVICTING that same instant.
+function absorbOpenaiSlot(file: AccountsFile, slot: OpenaiOauth): StoredAccount | undefined {
+  const { refresh, accountId } = slot
+  if (!refresh || !accountId) return undefined
+  let record = file.accounts.find((item) => providerOf(item) === "openai" && item.accountId === accountId)
+  if (!record) {
+    // Placeholder label: the email lives behind a /wham/usage call and this path makes NO
+    // network call, so it is left improvable rather than fabricated. Written on INSERT only,
+    // so a later capture never clobbers a label the user renamed by hand.
+    record = { id: `${OPENAI_ID_PREFIX}${accountId}`, label: `ChatGPT ${accountId.slice(0, 8)}`, refresh, provider: "openai", accountId }
+    file.accounts.push(record)
+  }
+  applyToken(record, { refresh, access: slot.access, expires: slot.expires })
+  // INV-O1's foundation: "this record occupied the slot at time T" is what wave 2b's
+  // OPENAI_QUARANTINE_MS is measured from. Stamped on every capture, not only on change.
+  record.lastActiveAt = Date.now()
+  return record
+}
+
+// Commits `token` into the slot. The caller MUST already hold withAuthLock — that lock is not
+// reentrant, so this never takes it itself, exactly like writeAuthAnthropic.
+//
+// COMPACT READ-MODIFY-WRITE, deliberately: the read below is the LAST thing before
+// atomicWriteJson and nothing but local filesystem I/O may come between them. codex rewrites
+// the whole file without our lock, so this window is the only one in which its concurrent
+// write can be clobbered; holding it to milliseconds instead of "the length of a network
+// call" is the entire mitigation. Do NOT hoist this read, and never await a network call
+// inside it.
+async function commitSlot(token: OpenaiSlotToken, seenRefresh: string | undefined): Promise<void> {
+  const path = await getAuthJsonPath()
+  const auth = (await readJson<Record<string, unknown>>(path)) ?? {}
+  const entry = auth["openai"]
+  const raw = entry && typeof entry === "object" ? (entry as { type?: unknown }) : undefined
+
+  // The `openai` key is SHARED between the ChatGPT OAuth flow and a plain API key. Silently
+  // overwriting a key the user pasted would destroy it with no way to recover it.
+  if (raw?.type === "api") throw new Error("auth.json 的 openai 条目是 API key,拒绝覆盖")
+  const slot = raw?.type === "oauth" ? (entry as OpenaiOauth) : undefined
+  // A refresh token we cannot attribute to any record: capture keys by accountId, so
+  // overwriting this would drop an unidentifiable chain tip for good (INV-O2 forbids it).
+  if (slot?.refresh && !slot.accountId) throw new Error("auth.json 的 openai 条目缺少 accountId,无法归档,拒绝覆盖")
+
+  if (slot?.refresh && slot.refresh !== seenRefresh) {
+    // INV-O2: codex rotated the tip between the caller's capture and this final read. Absorb
+    // the NEWER tip before overwriting it — local files only, no network (see above).
+    const file = await loadAccounts()
+    if (absorbOpenaiSlot(file, slot)) {
+      await saveAccounts(file)
+      log.info("openai-slot:absorb-midflight-rotation")
+    }
+  }
+
+  auth["openai"] = { type: "oauth", access: token.access ?? "", refresh: token.refresh, expires: token.expires ?? 0, accountId: token.accountId }
+  await atomicWriteJson(path, auth)
+  log.info("openai-slot:commit", { hasAccess: Boolean(token.access), expires: token.expires ?? 0 })
+}
+
+// Reads the slot and upserts its occupant into the store. A no-op that NEVER throws when
+// auth.json is missing, carries no `openai` entry, holds an api key, or holds an oauth entry
+// we cannot attribute — this runs from a background tick and must not be able to break it.
+// Caller MUST already hold withAuthLock.
+async function captureInLock(): Promise<StoredAccount | undefined> {
+  const slot = await readAuthOpenai()
+  if (!slot) return undefined
+  const file = await loadAccounts()
+  const record = absorbOpenaiSlot(file, slot)
+  if (!record) return undefined
+  // INV-O3: the slot is the truth, so bookkeeping follows the occupant here — never the
+  // reverse. An occupant we did not put there (out-of-band `opencode auth login`, another
+  // machine) is ADOPTED, not overwritten.
+  setActiveIdOf(file, "openai", record.id)
+  await saveAccounts(file)
+  log.info("openai-slot:captured", { id: record.id, label: record.label })
+  return record
+}
+
+export function captureOpenaiSlot(): Promise<StoredAccount | undefined> {
+  return withAuthLock(captureInLock)
+}
+
+export function switchToOpenaiAccount(id: string): Promise<StoredAccount> {
+  return withAuthLock(async () => {
+    // INV-O2 + INV-O3 BEFORE anything else, and before the target is read out of the store:
+    // absorb the outgoing occupant so a rotation codex performed since our last tick is
+    // superseded rather than dropped. Order matters — resolving the target first would let a
+    // switch to the account ALREADY in the slot write its own pre-rotation token back, which
+    // is a replay (`refresh_token_reused`) and revokes the whole family.
+    const outgoing = await captureInLock()
+
+    const file = await loadAccounts()
+    const target = file.accounts.find((account) => account.id === id)
+    if (!target) throw new Error("account not found")
+    // Structural guard, not a warning: a caller handing an anthropic id to the OPENAI slot
+    // writer would file an anthropic chain under codex's entry (and vice versa).
+    if (providerOf(target) !== "openai") throw new Error("该账号不是 ChatGPT 账号")
+    if (target.needsReauth) {
+      log.warn("openai-slot:switch-refuse-reauth", { id })
+      throw new Error("账号需重新登录")
+    }
+    // Without an accountId the entry we are about to write would be unattributable, so the
+    // NEXT switch away from it would have to refuse (see commitSlot). Never create that state.
+    const { accountId } = target
+    if (!accountId) throw new Error("该账号缺少 accountId,请重新登录 ChatGPT")
+
+    // DELIBERATELY NOT REFRESHING THE TARGET, even when its access token is already expired.
+    // This is the OPPOSITE of switchToAccount (the anthropic path) and it is intentional:
+    // codex is the slot's sole refresher and will lazily rotate a stale token on its very
+    // next request, so a POST from here would add a SECOND writer to a one-shot rotating
+    // chain for zero benefit — and losing that race replays a rotated token, which revokes
+    // the whole family and bricks the account permanently. If you came here to "align" the
+    // two paths by adding the refresh back: don't.
+    await commitSlot({ refresh: target.refresh, access: target.access, expires: target.expires, accountId }, outgoing?.refresh)
+
+    // Bookkeeping LAST, and on a FRESH read: commitSlot may have absorbed a mid-flight
+    // rotation into the store, so re-saving our pre-commit snapshot would erase that tip
+    // (INV-O2). A crash between the slot write and this save leaves the slot as the truth and
+    // the next capture re-adopts it (INV-O3) — self-healing either way.
+    const latest = await loadAccounts()
+    setActiveIdOf(latest, "openai", id)
+    await saveAccounts(latest)
+    log.info("openai-slot:switch-commit", { id, label: target.label })
+    return target
+  })
+}

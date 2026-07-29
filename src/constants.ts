@@ -35,6 +35,16 @@ export const TOKEN_EXPIRY_BUFFER_MS = 60_000
 // refresh cannot race it.
 export const INACTIVE_REFRESH_THRESHOLD_MS = 30 * 60_000
 
+// Quarantine window after an `openai` slot handover: the account that just LEFT the slot is
+// off-limits to any refresh of OURS for this long (INV-O1, enforced in wave 2b), because
+// codex may still have a request in flight that rotates the tip we just captured — and a
+// replayed refresh token answers `refresh_token_reused`, which revokes the whole family.
+// DERIVATION: codex refreshes at fetch-wrapper ENTRY, so the real overlap is one token POST
+// round-trip (seconds). 10 min is conservative headroom and still far below
+// INACTIVE_REFRESH_THRESHOLD_MS (30 min), so quarantine can never STARVE a token — it is
+// still refreshed with 20+ minutes of validity left.
+export const OPENAI_QUARANTINE_MS = 10 * 60_000
+
 // Active account is expired + an anthropic session is running: instead of racing
 // ex-machina to refresh, poll auth.json every ACTIVE_WAIT_POLL_MS until ex-machina
 // writes a fresh token, giving up after ACTIVE_WAIT_TIMEOUT_MS (then show cached).

@@ -104,7 +104,9 @@ function authJsonCandidates(): string[] {
   return list
 }
 
-async function readJson<T>(path: string): Promise<T | undefined> {
+// Read twin of atomicWriteJson: swallows missing / malformed files so every caller can treat
+// "no usable JSON" as undefined rather than branching on errno.
+export async function readJson<T>(path: string): Promise<T | undefined> {
   try {
     return JSON.parse(await readFile(path, "utf8")) as T
   } catch {
@@ -193,9 +195,11 @@ export async function readAuthAnthropic(): Promise<AnthropicOauth | undefined> {
   return undefined
 }
 
-// READ-ONLY by design: OpenCode's built-in codex plugin owns the `openai` entry and its
-// one-shot refresh token. This plugin must never write or refresh it — doing so would
-// repeat the ex-machina invalid_grant lockout, just for a different provider.
+// Narrowed to oauth, so a `{type:"api"}` key entry reads as undefined here — anything that
+// must REFUSE such an entry has to read the raw value instead (src/openai-slot.ts).
+// OpenCode's built-in codex plugin remains the `openai` entry's sole REFRESHER; the only
+// sanctioned writer on our side is the slot protocol in src/openai-slot.ts, which never
+// POSTs that one-shot chain.
 export async function readAuthOpenai(): Promise<OpenaiOauth | undefined> {
   const auth = await readJson<Record<string, unknown>>(await resolveAuthJsonPath())
   const entry = auth?.["openai"]

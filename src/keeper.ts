@@ -1,8 +1,9 @@
 import { watch, type FSWatcher } from "node:fs"
 import { dirname } from "node:path"
-import { getAuthJsonPath, loadAccounts, readAuthAnthropic } from "./accounts.ts"
+import { accountsOf, getAuthJsonPath, loadAccounts, readAuthAnthropic } from "./accounts.ts"
 import { KEEPALIVE_TICK_MS, WATCH_DEBOUNCE_MS } from "./constants.ts"
 import { log } from "./logger.ts"
+import { captureOpenaiSlot } from "./openai-slot.ts"
 import { acquireInactiveAccess, autoCapture, keepActiveFresh } from "./usage.ts"
 
 const KEEPER_REFRESH_DELAY_MS = 500
@@ -23,6 +24,15 @@ let lastSeenAuthRefresh: string | undefined
 // rotation-vs-new-login needs no guessing and a foreign token can never be attributed
 // to the wrong account.
 export async function onAuthJsonChanged(): Promise<void> {
+  // Openai slot first, in its OWN try/catch so neither provider's failure can skip the other.
+  // codex rotates the slot's refresh token on its own schedule and does not take our lock, so
+  // this watcher only SHORTENS the delay before that rotation is absorbed — a missed or
+  // coalesced fs event defers capture to the next keeperTick and can never corrupt anything.
+  try {
+    await captureOpenaiSlot()
+  } catch (error) {
+    log.warn("keeper:openai-capture-fail", { error: errorMessage(error) })
+  }
   try {
     const auth = await readAuthAnthropic()
     if (!auth?.refresh || auth.refresh === lastSeenAuthRefresh) return
@@ -40,6 +50,14 @@ export async function onAuthJsonChanged(): Promise<void> {
 // guards (active skip per INV-2, needsReauth skip, staleness threshold, 429 cooldown,
 // locking, revoked flagging) live inside acquireInactiveAccess.
 export async function keeperTick(isSessionRunning: () => boolean): Promise<void> {
+  // The CORRECTNESS FLOOR for absorbing codex's slot rotations (onAuthJsonChanged above is
+  // only a latency optimisation). No refresh of any openai chain here — codex is the slot's
+  // sole refresher, and keepalive for inactive openai accounts is a later wave.
+  try {
+    await captureOpenaiSlot()
+  } catch (error) {
+    log.warn("keeper:openai-capture-fail", { error: errorMessage(error) })
+  }
   try {
     await keepActiveFresh(isSessionRunning)
   } catch (error) {
@@ -47,7 +65,10 @@ export async function keeperTick(isSessionRunning: () => boolean): Promise<void>
   }
   let accounts
   try {
-    accounts = (await loadAccounts()).accounts
+    // ANTHROPIC-only: acquireInactiveAccess refreshes through Anthropic's TOKEN_URL and would
+    // therefore POST a captured openai refresh token to the wrong vendor, whose 400 then
+    // falsely brands that healthy account needs-reauth. Openai chains are codex's to refresh.
+    accounts = accountsOf(await loadAccounts(), "anthropic")
   } catch (error) {
     log.warn("keeper:tick-fail", { error: errorMessage(error) })
     return
