@@ -167,11 +167,20 @@ export function refreshToken(refresh: string): Promise<{ access: string; refresh
 // Escape hatch: one explicit refresh of a needsReauth account (user pressed enter on its
 // row). Success clears the flag via applyToken; a still-revoked token rethrows and keeps
 // the flag. Never called from inside another withAuthLock (sequential lock, no nesting).
-export async function retryFlaggedRefresh(id: string): Promise<void> {
+export async function retryFlaggedRefresh(id: string, expected: ProviderId = "anthropic"): Promise<void> {
   await withAuthLock(async () => {
     const file = await loadAccounts()
     const account = file.accounts.find((item) => item.id === id)
     if (!account) throw new Error("account not found")
+    // INV-P1, same choke point as switchToAccount: refreshToken POSTs to Anthropic's TOKEN_URL,
+    // so a cross-provider id would disclose that vendor's refresh token to platform.claude.com
+    // and have the resulting 400 brand a healthy account needsReauth. Defaults to anthropic —
+    // what every existing caller means — so an omitted argument fails closed.
+    const provider = providerOf(account)
+    if (provider !== expected) {
+      log.warn("usage:retry-refuse-provider", { id, expected, provider })
+      throw new Error("该账号与目标 provider 不一致,拒绝用 Claude 端点刷新")
+    }
     try {
       const fresh = await refreshToken(account.refresh)
       applyToken(account, fresh)

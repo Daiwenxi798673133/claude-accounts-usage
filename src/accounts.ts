@@ -43,6 +43,9 @@ const ACTIVE_ID_FIELD: Record<ProviderId, "activeId" | "openaiActiveId"> = {
   openai: "openaiActiveId",
 }
 
+// Derived, not re-listed: a new ProviderId added to the table above is picked up here for free.
+const PROVIDER_IDS = Object.keys(ACTIVE_ID_FIELD) as ProviderId[]
+
 export function providerOf(account: StoredAccount): ProviderId {
   return account.provider ?? "anthropic"
 }
@@ -239,8 +242,16 @@ export async function upsertAccount(id: string, label: string, token: AuthToken)
 
 export async function setActiveId(id: string): Promise<void> {
   const file = await loadAccounts()
-  if (!file.accounts.some((account) => account.id === id)) {
+  const account = file.accounts.find((item) => item.id === id)
+  if (!account) {
     log.warn("accounts:set-active-unknown", { id })
+    return
+  }
+  // This writes the ANTHROPIC pointer specifically, so a non-anthropic id would aim it at a
+  // record whose token never goes near auth.json's `anthropic` entry. Use setActiveIdOf for
+  // any other provider.
+  if (providerOf(account) !== "anthropic") {
+    log.warn("accounts:set-active-wrong-provider", { id, provider: providerOf(account) })
     return
   }
   const from = file.activeId
@@ -258,7 +269,11 @@ export async function removeAccount(id: string): Promise<StoredAccount | undefin
     const index = file.accounts.findIndex((account) => account.id === id)
     if (index < 0) return undefined
     const [removed] = file.accounts.splice(index, 1)
-    if (file.activeId === id) file.activeId = undefined
+    // Clear EVERY pointer naming this id rather than only the one matching providerOf(removed):
+    // a mis-tagged record would otherwise leave the other pointer dangling at a deleted account.
+    for (const provider of PROVIDER_IDS) {
+      if (activeIdOf(file, provider) === id) setActiveIdOf(file, provider, undefined)
+    }
     await saveAccounts(file)
     log.info("accounts:remove", { id, label: removed.label })
     return removed
