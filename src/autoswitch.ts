@@ -1,6 +1,6 @@
 import type { TuiPluginApi } from "@opencode-ai/plugin/tui"
 import { loadAccounts, readActiveId, type AccountsFile, type StoredAccount } from "./accounts.ts"
-import { log, redactHeaders, redactBody } from "./logger.ts"
+import { log, redactHeaders, redactBody, diagnosticHeaders } from "./logger.ts"
 import { openExhaustedAlert } from "./dialogs.tsx"
 import { latestTurn } from "./turn.ts"
 import { decideRedo, type PartLike } from "./continuation.ts"
@@ -84,6 +84,21 @@ function toErrorData(error: unknown): RetryErrorLike | undefined {
   const candidate = error as { name?: unknown; data?: RetryErrorLike }
   if (candidate.name === "APIError" && candidate.data && typeof candidate.data === "object") return candidate.data
   return undefined
+}
+
+// Key names only, never values: toErrorData() unwraps solely `name === "APIError"`, so an
+// error shaped any other way reads as "no data at all" and would wrongly look like proof
+// that the provider sends nothing.
+function describeRawError(error: unknown): Record<string, unknown> {
+  if (typeof error !== "object" || error === null) return { kind: typeof error }
+  const candidate = error as Record<string, unknown>
+  const data = candidate.data
+  return {
+    kind: "object",
+    name: typeof candidate.name === "string" ? candidate.name : undefined,
+    keys: Object.keys(candidate),
+    dataKeys: typeof data === "object" && data !== null ? Object.keys(data) : undefined,
+  }
 }
 
 function score(usage?: UsageResponse): number {
@@ -359,6 +374,30 @@ export function installAutoSwitch(api: TuiPluginApi): AutoSwitchController {
     return currentTurnProvider(sessionID) === "anthropic"
   }
 
+  // Debug-only, no behaviour change. The ChatGPT limit signature documented in openai/codex
+  // (429 + body error.type=usage_limit_reached + x-codex-* headers) is UNVERIFIED on the path
+  // a TUI plugin actually receives: session.status delivers a bare message string and nothing
+  // else, so that signature may be unreachable here. Capture what a non-anthropic turn really
+  // carries, so the openai detector gets written against a real sample instead of the Rust source.
+  function probeForeignLimit(sessionID: string, source: "retry" | "error", error: RetryErrorLike, raw?: unknown): void {
+    const provider = currentTurnProvider(sessionID)
+    if (provider === "anthropic") return
+    const failed = latestTurn(api.state.session.messages(sessionID))?.failed
+    const assistant = failed && failed.role === "assistant" ? failed : undefined
+    log.debug("autoswitch:foreign-limit-probe", {
+      source,
+      provider,
+      providerID: assistant?.providerID,
+      modelID: assistant?.modelID,
+      statusCode: error.statusCode,
+      message: redactBody(error.message),
+      body: redactBody(error.responseBody),
+      headerKeys: redactHeaders(error.responseHeaders),
+      limitHeaders: diagnosticHeaders(error.responseHeaders),
+      rawEnvelope: source === "error" ? describeRawError(raw) : undefined,
+    })
+  }
+
   function pickNext(file: AccountsFile, tried: Set<string>, activeId?: string): StoredAccount | undefined {
     const now = Date.now()
     const candidates = file.accounts.filter(
@@ -567,6 +606,7 @@ export function installAutoSwitch(api: TuiPluginApi): AutoSwitchController {
     }
     if (status?.type !== "retry" || !ENABLED || !dedup(event.id)) return
     const error: RetryErrorLike = { message: status.message }
+    probeForeignLimit(sid, "retry", error)
     const matched = isUsageLimit(error)
     const anthropic = isConfirmedAnthropicSession(event.properties.sessionID)
     log.debug("autoswitch:status-decision", { matched, anthropic })
@@ -586,6 +626,7 @@ export function installAutoSwitch(api: TuiPluginApi): AutoSwitchController {
     })
     if (sessionID) runningSessions.delete(sessionID)
     if (!ENABLED || !dedup(event.id) || !sessionID) return
+    probeForeignLimit(sessionID, "error", error ?? {}, event.properties.error)
     const matched = !!error && isUsageLimit(error)
     const anthropic = isConfirmedAnthropicSession(sessionID)
     log.debug("autoswitch:error-decision", { matched, anthropic })
