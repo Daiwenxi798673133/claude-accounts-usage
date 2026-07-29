@@ -16,6 +16,18 @@ export class OpenaiRefreshRevokedError extends Error {
   }
 }
 
+// Transient (still-retryable) refresh failure. `status` rides along so a caller can apply a
+// per-status backoff — the openai twin of usage.ts's REFRESH_429_COOLDOWN_MS — without pattern
+// matching on a human-readable message. Message text is unchanged from the plain Error it
+// replaces, because the only thing that must never happen here is being mistaken for
+// OpenaiRefreshRevokedError: that would brand a healthy account as needing re-login.
+export class OpenaiRefreshFailedError extends Error {
+  constructor(readonly status: number) {
+    super(`openai token refresh failed (${status})`)
+    this.name = "OpenaiRefreshFailedError"
+  }
+}
+
 // OpenAI rotates the refresh token on every use, so these are the only terminal verdicts —
 // everything else (429/5xx/network) is transient and MUST stay retryable, or a passing
 // outage would permanently brand healthy accounts as needing re-login.
@@ -116,7 +128,7 @@ export async function refreshOpenaiToken(
       throw new OpenaiRefreshRevokedError(refresh, code)
     }
     log.warn("openai-token:refresh-failed", { status: res.status })
-    throw new Error(`openai token refresh failed (${res.status})`)
+    throw new OpenaiRefreshFailedError(res.status)
   }
 
   const json = (await res.json().catch(() => undefined)) as TokenResponse | undefined

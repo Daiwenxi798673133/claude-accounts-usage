@@ -48,22 +48,19 @@ const writeAuth = (entry) => writeFileSync(authPath, JSON.stringify(entry ? { an
 const writeAuthRaw = (obj) => writeFileSync(authPath, JSON.stringify(obj))
 const readAuth = () => JSON.parse(readFileSync(authPath, "utf8")).anthropic
 
+// Spread the real module rather than re-listing it (the lockfile.test.ts pattern): a hand-written
+// list silently DROPS every constant it has not heard of, so the moment keeper.ts's import graph
+// reached openai-token.ts (OPENAI_CLIENT_ID / OPENAI_TOKEN_URL) the \`import keeper.ts\` below
+// link-failed and fell through to the no-op stub — the keeper tests kept passing while asserting
+// on nothing. Only the four values these scenarios actually need to differ are overridden.
+const realConstants = await import(join(SRC, "constants.ts"))
 mock.module(join(SRC, "constants.ts"), () => ({
+  ...realConstants,
   CLIENT_ID: "test-client-id",
   TOKEN_URL,
-  USAGE_ENDPOINT: "https://api.anthropic.com/api/oauth/usage",
-  PROFILE_ENDPOINT: "https://api.anthropic.com/api/oauth/profile",
-  OAUTH_BETA: "oauth-2025-04-20",
-  TOKEN_EXPIRY_BUFFER_MS: 60000,
-  INACTIVE_REFRESH_THRESHOLD_MS: 1800000,
   ACTIVE_WAIT_TIMEOUT_MS: 80,
   ACTIVE_WAIT_POLL_MS: 5,
-  NETWORK_TIMEOUT_MS: 15000,
-  KEEPALIVE_TICK_MS: 300000,
   WATCH_DEBOUNCE_MS: 50,
-  LOCK_STALE_MS: 45000,
-  LOCK_ACQUIRE_TIMEOUT_MS: 30000,
-  LOCK_POLL_MS: 100,
 }))
 
 const USAGE_ENDPOINT = "https://api.anthropic.com/api/oauth/usage"

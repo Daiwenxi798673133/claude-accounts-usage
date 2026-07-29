@@ -81,6 +81,15 @@ export async function fetchOpenaiUsage(
 
   try {
     const res = await fetch(OPENAI_USAGE_ENDPOINT, { headers, signal: AbortSignal.timeout(NETWORK_TIMEOUT_MS) })
+    // SCORING HAZARD, recorded here for whoever wires ChatGPT into candidate selection: the two
+    // degraded returns below carry `windows: []`, and an EMPTY array is NOT a missing snapshot.
+    // scoreWindows (providers.ts) scores `[]` as 0 — i.e. "least used, best candidate" — whereas a
+    // genuinely unknown usage is encoded as an ABSENT snapshot and scores +Infinity. So an `error`
+    // / `needsReauth` result MUST be mapped to a MISSING snapshot before it reaches any scoring or
+    // selection path, or an account we could not even reach would win every selection. Nothing
+    // scores these today (autoswitch's pool is anthropic-only, and the keepalive pass does not
+    // fetch usage at all), which is exactly why the trap is documented rather than "fixed" at a
+    // call site that does not yet exist.
     if (res.status === 401 || res.status === 403) {
       log.info("openai-usage:needs-reauth", { status: res.status })
       return { windows: [], needsReauth: true }

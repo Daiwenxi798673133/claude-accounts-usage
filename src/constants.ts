@@ -45,6 +45,18 @@ export const INACTIVE_REFRESH_THRESHOLD_MS = 30 * 60_000
 // still refreshed with 20+ minutes of validity left.
 export const OPENAI_QUARANTINE_MS = 10 * 60_000
 
+// Keep-alive refresh of INACTIVE ChatGPT accounts ships DARK, and the reason is COVERAGE, not
+// doubt about the design: the maintainer has exactly ONE ChatGPT account, which therefore always
+// occupies the auth.json `openai` slot and is therefore always excluded by INV-O1 — so on the only
+// machine this code has ever run on, the refresh branch is UNREACHABLE and has zero real-machine
+// coverage. Its failure mode is not a degraded panel: a replayed refresh token answers
+// `refresh_token_reused`, which revokes the whole token family, so the account is PERMANENTLY DEAD
+// and the user must re-login. src/openai-keepalive.test.ts is the only defence that has ever
+// actually run, so this stays false until someone with TWO ChatGPT accounts can exercise the path.
+// Deliberately NOT env-overridable: an escape hatch is just a way to enable this by accident.
+// While false the whole feature is inert — no POST, no store read, no lock (see keeper.ts).
+export const OPENAI_KEEPALIVE_ENABLED = false
+
 // OpenAI auto-switch ships DARK. It stays false until the `autoswitch:foreign-limit-probe`
 // diagnostic confirms that a ChatGPT limit payload (429 + body error.type=usage_limit_reached,
 // or the x-codex-* reset headers) actually REACHES a TUI plugin: `session.status` delivers only a

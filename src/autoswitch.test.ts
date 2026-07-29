@@ -317,7 +317,11 @@ function setupMultiStep(lastAssistantParts: unknown[]) {
 // `providerID` is optional and defaults to "anthropic", so every pre-existing spec is unchanged;
 // P8 needs two sessions under DIFFERENT providers in one controller, which the single shared
 // `messages` array of setup() cannot express.
-type SessionSpec = { userParts?: unknown[]; assistantSteps: unknown[][]; providerID?: string }
+// `omitProviderID` builds an assistant message with NO providerID field at all, which P10 needs and
+// no other spec can express: an absent providerID and a foreign one both read as "other" through
+// toProviderId, but only the absent case can arrive from OpenCode for a turn of OUR provider, so the
+// two must stay separately assertable.
+type SessionSpec = { userParts?: unknown[]; assistantSteps: unknown[][]; providerID?: string; omitProviderID?: boolean }
 const defaultUserParts = (): unknown[] => [{ type: "text", text: "hello", synthetic: false, ignored: false }]
 
 // Per-session message/part registry so one controller can host several sessionIDs at once (C7),
@@ -328,6 +332,7 @@ function setupSessions(specs: Record<string, SessionSpec>) {
   const calls = { abort: 0, revert: [] as unknown[], promptAsync: [] as unknown[] }
   const sessionMessages = new Map<string, Array<Record<string, unknown>>>()
   const sessionProvider = new Map<string, string>()
+  const noProviderID = new Set<string>()
   const parts: Record<string, unknown[]> = {}
   const stepCount: Record<string, number> = {}
 
@@ -335,15 +340,18 @@ function setupSessions(specs: Record<string, SessionSpec>) {
     const n = (stepCount[sessionID] = (stepCount[sessionID] ?? 0) + 1)
     const id = `${sessionID}-a${n}`
     parts[id] = stepParts
-    sessionMessages.get(sessionID)?.push({
+    const message: Record<string, unknown> = {
       id,
       role: "assistant",
       parentID: `${sessionID}-u`,
-      providerID: sessionProvider.get(sessionID) ?? "anthropic",
       modelID: "claude-x",
       agent: "build",
       error: undefined,
-    })
+    }
+    // Omitted, not set to undefined: the code under test reads `assistant.providerID === "anthropic"`,
+    // and only a genuinely absent key reproduces what OpenCode delivers for an unattributed turn.
+    if (!noProviderID.has(sessionID)) message.providerID = sessionProvider.get(sessionID) ?? "anthropic"
+    sessionMessages.get(sessionID)?.push(message)
     return id
   }
 
@@ -352,6 +360,7 @@ function setupSessions(specs: Record<string, SessionSpec>) {
     parts[userId] = spec.userParts ?? defaultUserParts()
     sessionMessages.set(sessionID, [{ id: userId, role: "user", parentID: undefined }])
     if (spec.providerID) sessionProvider.set(sessionID, spec.providerID)
+    if (spec.omitProviderID) noProviderID.add(sessionID)
     for (const stepParts of spec.assistantSteps) pushAssistant(sessionID, stepParts)
   }
 
@@ -1262,6 +1271,110 @@ test("P8:确认为 openai 的会话不算 anthropic running —— 记账侧的�
   fireStatus(handlers, "busy", "s2")
   expect(controller.isSessionRunning()).toBe(false)
   controller.dispose()
+})
+
+// Cools acc1 with acc2 excluded, so acc1's cooldown is the ONLY thing standing between a later
+// anthropic limit and a switch back into acc1. That makes "was the cooldown cleared?" observable
+// through selection — the same lever I28-i uses, and the only one available here because
+// setupSessions has no kv snapshot.
+async function coolAcc1ThenIdle(idleSessions: string[], specs: Record<string, SessionSpec>) {
+  switchCalls.length = 0
+  dialogCalls.exhausted.length = 0
+  accountsOverride = { accounts: [{ id: "acc1", label: "A" }, { id: "acc2", label: "B", excluded: true }], activeId: "acc1" }
+  const { handlers, calls, controller } = setupSessions(specs)
+  controller.setUsageCache([])
+  fireRetry(handlers, "evt-cool", "sAnth")
+  await flush(() => dialogCalls.exhausted.length > 0)
+  if (switchCalls.length !== 0) throw new Error("fixture broken: acc1 should have been cooled, not switched away")
+
+  for (const sid of idleSessions) fireIdle(handlers, `evt-idle-${sid}`, sid)
+  await new Promise((resolve) => setTimeout(resolve, 20))
+
+  // acc2 becomes active, so the ONLY candidate a fresh limit could switch to is acc1 — reachable if
+  // and only if its cooldown was (wrongly) cleared by the idle turns above.
+  accountsOverride.activeId = "acc2"
+  dialogCalls.exhausted.length = 0
+  fireRetry(handlers, "evt-probe", "sProbe")
+  await flush(() => switchCalls.length > 0 || dialogCalls.exhausted.length > 0)
+  return { switched: [...switchCalls], stoodDown: dialogCalls.exhausted.length > 0, calls, controller }
+}
+
+const completedTool = () => [{ type: "tool", tool: "read", state: { status: "completed" } }]
+
+// Regression lock on a shipped bug: onIdle used to clear the cooldown on ANY successful turn, so a
+// ChatGPT reply lifted a still-rate-limited Claude account back into selection and burned a switch.
+test("P9:onIdle 只有 anthropic 成功回合才清冷却 —— ChatGPT 成功回合绝不清 Claude 号的冷却", async () => {
+  try {
+    const out = await coolAcc1ThenIdle(["sOpenai"], {
+      sAnth: { assistantSteps: [completedTool()] },
+      sProbe: { assistantSteps: [completedTool()] },
+      sOpenai: { assistantSteps: [[{ type: "text", text: "hi" }]], providerID: "openai" },
+    })
+    expect(out.switched).not.toContain("acc1")
+    expect(out.switched.length).toBe(0)
+    expect(out.stoodDown).toBe(true)
+    out.controller.dispose()
+  } finally {
+    accountsOverride = undefined
+  }
+})
+
+test("P10:onIdle 遇到无 providerID 的成功回合同样不清冷却(未知 provider 只能少清,不能早清)", async () => {
+  try {
+    const out = await coolAcc1ThenIdle(["sNoProv"], {
+      sAnth: { assistantSteps: [completedTool()] },
+      sProbe: { assistantSteps: [completedTool()] },
+      sNoProv: { assistantSteps: [[{ type: "text", text: "hi" }]], omitProviderID: true },
+    })
+    expect(out.switched).not.toContain("acc1")
+    expect(out.switched.length).toBe(0)
+    expect(out.stoodDown).toBe(true)
+    out.controller.dispose()
+  } finally {
+    accountsOverride = undefined
+  }
+})
+
+// The counterpart that proves P9/P10 lock the PROVIDER check and not a broken fixture: the very same
+// harness, an anthropic success, and the cooldown really does clear.
+test("P11:同一套 harness 下 anthropic 成功回合确实清掉了冷却(证明 P9/P10 卡的是 provider 判据)", async () => {
+  try {
+    const out = await coolAcc1ThenIdle(["sAnth"], {
+      sAnth: { assistantSteps: [completedTool()] },
+      sProbe: { assistantSteps: [completedTool()] },
+    })
+    expect(out.switched).toContain("acc1")
+    out.controller.dispose()
+  } finally {
+    accountsOverride = undefined
+  }
+})
+
+// The hook injects a synthetic limit STRAIGHT into handleLimit, bypassing decideLimit and therefore
+// the dark-launch gate too, so an unpinned hook would drag a ChatGPT session into the anthropic
+// switch/stall bookkeeping. The second half also proves the one-shot was not silently consumed.
+test("P12:force-limit 钩子在非 anthropic 会话上不触发,且不被消耗 —— 之后的 anthropic 会话仍能注入一次", async () => {
+  process.env.CLAUDE_AUTOSWITCH_FORCE_LIMIT_ONCE = "1"
+  switchCalls.length = 0
+  try {
+    const { handlers, calls, controller } = setupSessions({
+      sOpenai: { assistantSteps: [completedTool()], providerID: "openai" },
+      sAnth: { assistantSteps: [completedTool()] },
+    })
+    fireIdle(handlers, "evt-P12-openai-idle", "sOpenai")
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(switchCalls.length).toBe(0)
+    expect(calls.promptAsync.length).toBe(0)
+
+    fireIdle(handlers, "evt-P12-anth-idle", "sAnth")
+    await flush(() => calls.promptAsync.length > 0)
+    expect(switchCalls).toEqual(["acc2"])
+    expect(calls.promptAsync.length).toBe(1)
+    controller.dispose()
+  } finally {
+    delete process.env.CLAUDE_AUTOSWITCH_FORCE_LIMIT_ONCE
+    switchCalls.length = 0
+  }
 })
 
 // A ChatGPT record living in the SAME pool file — exactly what the openai capture wave writes.
