@@ -280,6 +280,11 @@ function AccountsPanel(props: {
 
   return (
     <box paddingTop={1} paddingBottom={1} paddingLeft={2} paddingRight={2} gap={1} flexDirection="column">
+      <box flexDirection="row" justifyContent="center" width="100%">
+        <text fg={theme().text}>
+          <b>账号用量</b>
+        </text>
+      </box>
       <box flexDirection="row" gap={2}>
         <For each={tabs()}>
           {(label, i) => {
