@@ -4,8 +4,20 @@ import { useKeyboard } from "@opentui/solid"
 import type { TuiPluginApi } from "@opencode-ai/plugin/tui"
 import type { StoredAccount } from "./accounts.ts"
 import { NEEDS_REAUTH_ERROR, type AccountUsage, type UsageResponse, type UsageWindow } from "./usage.ts"
-import type { OpenaiUsage } from "./openai-usage.ts"
+import type { OpenaiUsage, OpenaiWindow } from "./openai-usage.ts"
 import { currentConversation } from "./current-conversation.ts"
+import {
+  clampSelection,
+  initialPageSelection,
+  moveSelection,
+  openaiRows,
+  panelPages,
+  selectedIndex,
+  unattributedOpenaiUsage,
+  PAGE_LABEL,
+  type OpenaiRow,
+  type OpenaiRowState,
+} from "./panel-model.ts"
 
 export type UsageState = {
   loading: boolean
@@ -13,6 +25,10 @@ export type UsageState = {
   updatedAt?: number
   error?: string
   openai?: OpenaiUsage
+  // Tracked apart from `loading`, which covers the Anthropic collect only. The ChatGPT fetch
+  // settles AFTER that flag goes false, so sharing it would make the slot occupant's row read
+  // "额度未知" for the gap between the two — an honest-looking lie about a call still in flight.
+  openaiLoading: boolean
 }
 
 function bar(util: number, width = 18): string {
@@ -132,7 +148,60 @@ function AccountRow(props: {
   )
 }
 
-function OpenaiSection(props: { api: TuiPluginApi; usage: OpenaiUsage }) {
+function rowError(state: OpenaiRowState): string | undefined {
+  return state.kind === "error" ? state.message : undefined
+}
+
+// D1's copy. Split by reason because the occupant of the slot cannot sensibly be told to
+// "switch to this account" — it already is the one switched to.
+function rowUnknown(state: OpenaiRowState): string | undefined {
+  if (state.kind !== "unknown") return undefined
+  return state.reason === "not-in-slot" ? "额度未知(切换到该账号后可见)" : "额度未知(未取到实时数据)"
+}
+
+function rowWindows(state: OpenaiRowState): OpenaiWindow[] {
+  return state.kind === "windows" ? state.windows : []
+}
+
+function OpenaiAccountRow(props: { api: TuiPluginApi; row: OpenaiRow; selected: boolean; pendingDelete: boolean }) {
+  const theme = () => props.api.theme.current
+  const state = () => props.row.state
+  return (
+    <box flexDirection="column">
+      <box flexDirection="row" justifyContent="space-between" gap={1}>
+        <box flexDirection="row" gap={1}>
+          <text fg={props.selected ? theme().primary : theme().textMuted}>{props.selected ? "▶" : " "}</text>
+          <text fg={props.selected ? theme().primary : theme().text}>
+            {props.row.active ? "●" : "○"} {props.row.account.label}
+            {props.row.active ? " In Use" : ""}
+          </text>
+          <Show when={props.pendingDelete}>
+            <text fg={theme().error}>确认删除? 再按 d · 其他键取消</text>
+          </Show>
+        </box>
+        <Show when={props.row.account.excluded}>
+          <text fg="#22D3EE">不自动切</text>
+        </Show>
+      </box>
+      <box flexDirection="column" paddingLeft={4}>
+        <Show when={rowError(state())}>{(message) => <text fg={theme().error}>{message()}</text>}</Show>
+        <Show when={state().kind === "needs-reauth"}>
+          <text fg={theme().warning}>需重新登录(用 opencode auth login 重新登录 OpenAI)</text>
+        </Show>
+        <Show when={rowUnknown(state())}>{(message) => <text fg={theme().textMuted}>{message()}</text>}</Show>
+        <Show when={state().kind === "loading"}>
+          <text fg={theme().textMuted}>加载中…</text>
+        </Show>
+        <For each={rowWindows(state())}>{(win) => <WindowRow api={props.api} name={win.label} win={win} />}</For>
+      </box>
+    </box>
+  )
+}
+
+// The slot occupant we could not file under any stored account (see unattributedOpenaiUsage).
+// It has no id, so it cannot be a selectable row — this is the pre-list read-only presentation,
+// kept verbatim so those numbers survive the page becoming a list.
+function UnattributedOpenaiSection(props: { api: TuiPluginApi; usage: OpenaiUsage }) {
   const theme = () => props.api.theme.current
   return (
     <box flexDirection="column">
@@ -141,6 +210,7 @@ function OpenaiSection(props: { api: TuiPluginApi; usage: OpenaiUsage }) {
         <Show when={props.usage.planType}>
           <text fg={theme().textMuted}>{props.usage.planType}</text>
         </Show>
+        <text fg={theme().textMuted}>未收录,无法切换</text>
       </box>
       <box flexDirection="column" paddingLeft={4}>
         <Show when={props.usage.needsReauth}>
@@ -155,28 +225,63 @@ function OpenaiSection(props: { api: TuiPluginApi; usage: OpenaiUsage }) {
   )
 }
 
+const ROW_KEYS_HINT = "↑↓ 选择 · enter 切换 · m 不自动切 · d 删除"
+
 function AccountsPanel(props: {
   api: TuiPluginApi
   accounts: StoredAccount[]
   activeId?: string
+  openaiAccounts: StoredAccount[]
+  openaiActiveId?: string
   state: () => UsageState
   onSwitch: (id: string) => void
+  // Separate from onSwitch because the two providers write DIFFERENT auth.json entries;
+  // onDelete / onToggleExclude stay shared because their writers are already provider-agnostic.
+  onOpenaiSwitch: (id: string) => void
   onDelete: (id: string) => void
   onToggleExclude: (id: string, next: boolean) => void
 }) {
   const api = props.api
   const theme = () => api.theme.current
   const [accounts, setAccounts] = createSignal(props.accounts)
-  const start = props.accounts.findIndex((account) => account.id === props.activeId)
-  const [index, setIndex] = createSignal(start < 0 ? 0 : start)
+  const [openaiAccounts, setOpenaiAccounts] = createSignal(props.openaiAccounts)
+  const [selection, setSelection] = createSignal(
+    initialPageSelection({
+      claude: props.accounts,
+      claudeActiveId: props.activeId,
+      chatgpt: props.openaiAccounts,
+      chatgptActiveId: props.openaiActiveId,
+    }),
+  )
   const [pendingDelete, setPendingDelete] = createSignal(false)
   const [tab, setTab] = createSignal(0)
 
-  const tabs = createMemo(() => (props.state().openai ? ["Claude", "ChatGPT"] : ["Claude"]))
-  // The ChatGPT tab appears only once its usage resolves, so clamp rather than read a tab
-  // index that can outlive the tab it pointed at.
-  const activeTab = createMemo(() => Math.min(tab(), tabs().length - 1))
-  const onClaudeTab = () => activeTab() === 0
+  // Narrowing memos, not conveniences. `state` is ONE signal, so reading it directly would make
+  // every Claude partial invalidate the ChatGPT rows and force <For> to rebuild the whole list;
+  // a memo only notifies when its value actually changes, and the spread in setState preserves
+  // the OpenaiUsage reference across unrelated updates.
+  const openaiUsage = createMemo(() => props.state().openai)
+  const openaiLoading = createMemo(() => props.state().openaiLoading)
+
+  const openaiRowList = createMemo(() =>
+    openaiRows({
+      accounts: openaiAccounts(),
+      activeId: props.openaiActiveId,
+      usage: openaiUsage(),
+      loading: openaiLoading(),
+    }),
+  )
+  const unattributed = createMemo(() =>
+    unattributedOpenaiUsage({ accounts: openaiAccounts(), activeId: props.openaiActiveId, usage: openaiUsage() }),
+  )
+  // The un-attributed block is page content without being a row, so it keeps the ChatGPT page
+  // alive on its own — otherwise a slot occupant we cannot file would lose its page entirely.
+  const chatgptCount = createMemo(() => openaiRowList().length + (unattributed() ? 1 : 0))
+  const pages = createMemo(() => panelPages({ claude: accounts().length, chatgpt: chatgptCount() }))
+  // A page disappears the moment its provider's list empties, so clamp rather than read a page
+  // index that can outlive the page it pointed at.
+  const pageIndex = createMemo(() => clampSelection(tab(), pages().length))
+  const page = createMemo(() => pages()[pageIndex()])
 
   const usageById = createMemo(() => {
     const map = new Map<string, AccountUsage>()
@@ -184,22 +289,34 @@ function AccountsPanel(props: {
     return map
   })
 
+  const rowCount = () => (page() === "claude" ? accounts().length : openaiRowList().length)
+  const index = () => selectedIndex(selection(), page(), rowCount())
+  const selectedAccount = () => (page() === "claude" ? accounts()[index()] : openaiRowList()[index()]?.account)
+  const pageActiveId = () => (page() === "claude" ? props.activeId : props.openaiActiveId)
+  const footerHint = () => {
+    if (page() === "claude") return ROW_KEYS_HINT
+    // A ChatGPT page can consist of nothing but the un-attributed block, and then there is no
+    // row for any of those four keys to act on.
+    return openaiRowList().length > 0 ? ROW_KEYS_HINT : "仅展示,该账号未被收录"
+  }
+
   function move(delta: number): void {
     setPendingDelete(false)
-    setIndex((i) => Math.max(0, Math.min(accounts().length - 1, i + delta)))
+    setSelection((current) => moveSelection(current, page(), delta, rowCount()))
   }
 
   function confirm(): void {
-    const account = accounts()[index()]
+    const account = selectedAccount()
     if (!account) return
     api.ui.dialog.clear()
-    props.onSwitch(account.id)
+    if (page() === "claude") props.onSwitch(account.id)
+    else props.onOpenaiSwitch(account.id)
   }
 
   function requestDelete(): void {
-    const account = accounts()[index()]
+    const account = selectedAccount()
     if (!account) return
-    if (account.id === props.activeId) {
+    if (account.id === pageActiveId()) {
       api.ui.toast({ variant: "warning", message: "无法删除当前账号(会被自动重新收录)" })
       return
     }
@@ -207,17 +324,23 @@ function AccountsPanel(props: {
   }
 
   function performDelete(): void {
-    const account = accounts()[index()]
+    const account = selectedAccount()
     setPendingDelete(false)
-    if (!account || account.id === props.activeId) return
+    if (!account || account.id === pageActiveId()) return
+    const onClaude = page() === "claude"
     props.onDelete(account.id)
-    const next = accounts().filter((item) => item.id !== account.id)
-    if (next.length === 0) {
+    const next = (onClaude ? accounts() : openaiAccounts()).filter((item) => item.id !== account.id)
+    // Only an EMPTY PANEL closes. Emptying one page while the other still has content must fall
+    // through to that page instead: panelPages drops the emptied one and pageIndex re-clamps.
+    const claudeLeft = onClaude ? next.length : accounts().length
+    const chatgptLeft = (onClaude ? openaiAccounts().length : next.length) + (unattributed() ? 1 : 0)
+    if (claudeLeft === 0 && chatgptLeft === 0) {
       api.ui.dialog.clear()
       return
     }
-    setAccounts(next)
-    setIndex((i) => Math.min(i, next.length - 1))
+    if (onClaude) setAccounts(next)
+    else setOpenaiAccounts(next)
+    setSelection((current) => moveSelection(current, onClaude ? "claude" : "chatgpt", 0, next.length))
   }
 
   useKeyboard((evt) => {
@@ -225,19 +348,16 @@ function AccountsPanel(props: {
       evt.preventDefault()
       evt.stopPropagation()
       setPendingDelete(false)
-      setTab((t) => (t + 1) % tabs().length)
+      setTab((pageIndex() + 1) % pages().length)
       return
     }
     if (evt.name === "left" || evt.name === "h") {
       evt.preventDefault()
       evt.stopPropagation()
       setPendingDelete(false)
-      setTab((t) => (t + tabs().length - 1) % tabs().length)
+      setTab((pageIndex() + pages().length - 1) % pages().length)
       return
     }
-    // Account actions belong to the Claude tab only; the ChatGPT tab is read-only, so
-    // letting enter/d/m through there would act on an invisible Claude selection.
-    if (!onClaudeTab()) return
     if (evt.name === "d") {
       evt.preventDefault()
       evt.stopPropagation()
@@ -268,11 +388,14 @@ function AccountsPanel(props: {
       evt.preventDefault()
       evt.stopPropagation()
       setPendingDelete(false)
-      const account = accounts()[index()]
+      const account = selectedAccount()
       if (!account) return
       const next = !account.excluded
       props.onToggleExclude(account.id, next)
-      setAccounts((list) => list.map((item) => (item.id === account.id ? { ...item, excluded: next } : item)))
+      const patch = (list: StoredAccount[]) =>
+        list.map((item) => (item.id === account.id ? { ...item, excluded: next } : item))
+      if (page() === "claude") setAccounts(patch)
+      else setOpenaiAccounts(patch)
       return
     }
     setPendingDelete(false)
@@ -286,10 +409,14 @@ function AccountsPanel(props: {
         </text>
       </box>
       <box flexDirection="row" gap={2}>
-        <For each={tabs()}>
-          {(label, i) => {
-            const on = () => activeTab() === i()
-            return <text fg={on() ? theme().primary : theme().textMuted}>{on() ? <b>{label}</b> : label}</text>
+        <For each={pages()}>
+          {(id, i) => {
+            const on = () => pageIndex() === i()
+            return (
+              <text fg={on() ? theme().primary : theme().textMuted}>
+                {on() ? <b>{PAGE_LABEL[id]}</b> : PAGE_LABEL[id]}
+              </text>
+            )
           }}
         </For>
       </box>
@@ -301,7 +428,7 @@ function AccountsPanel(props: {
           </box>
         )}
       </Show>
-      <Show when={onClaudeTab()}>
+      <Show when={page() === "claude"}>
         <For each={accounts()}>
           {(account, i) => (
             <AccountRow
@@ -316,16 +443,31 @@ function AccountsPanel(props: {
           )}
         </For>
       </Show>
-      <Show when={!onClaudeTab()}>
-        <Show when={props.state().openai}>{(usage) => <OpenaiSection api={api} usage={usage()} />}</Show>
+      <Show when={page() === "chatgpt"}>
+        <box flexDirection="column" gap={1}>
+          <Show when={unattributed()}>{(usage) => <UnattributedOpenaiSection api={api} usage={usage()} />}</Show>
+          <For each={openaiRowList()}>
+            {(row, i) => (
+              <OpenaiAccountRow
+                api={api}
+                row={row}
+                selected={i() === index()}
+                pendingDelete={pendingDelete() && i() === index()}
+              />
+            )}
+          </For>
+          {/* D2: `m` writes a flag that nothing consumes yet (OPENAI_AUTOSWITCH_ENABLED is false),
+              so without this line the control reads as governing behaviour that does not exist. */}
+          <text fg={theme().textMuted}>ChatGPT 尚未启用自动切号,切换需手动进行</text>
+        </box>
       </Show>
       <Show when={props.state().error}>
         <text fg={theme().error}>{props.state().error}</text>
       </Show>
       <box flexDirection="row" justifyContent="space-between" gap={2}>
         <text fg={theme().textMuted}>
-          {onClaudeTab() ? "↑↓ 选择 · enter 切换 · m 不自动切 · d 删除" : "仅展示,暂不支持切号"}
-          {tabs().length > 1 ? " · tab 切页" : ""} · esc 关闭
+          {footerHint()}
+          {pages().length > 1 ? " · tab 切页" : ""} · esc 关闭
         </text>
         <Show when={props.state().updatedAt}>
           <text fg={theme().textMuted}>更新于 {clockTime(props.state().updatedAt!)}</text>
@@ -353,25 +495,32 @@ export function openExhaustedAlert(api: TuiPluginApi, soonestMs?: number): void 
   api.ui.dialog.replace(() => <Alert title="额度已满" message={message} onConfirm={() => api.ui.dialog.clear()} />)
 }
 
-export function openUsageDialog(
-  api: TuiPluginApi,
-  accounts: StoredAccount[],
-  activeId: string | undefined,
-  state: () => UsageState,
-  onSwitch: (id: string) => void | Promise<void>,
-  onDelete: (id: string) => void | Promise<void>,
-  onToggleExclude: (id: string, next: boolean) => void | Promise<void>,
-): void {
+export type UsageDialogOptions = {
+  accounts: StoredAccount[]
+  activeId?: string
+  openaiAccounts: StoredAccount[]
+  openaiActiveId?: string
+  state: () => UsageState
+  onSwitch: (id: string) => void | Promise<void>
+  onOpenaiSwitch: (id: string) => void | Promise<void>
+  onDelete: (id: string) => void | Promise<void>
+  onToggleExclude: (id: string, next: boolean) => void | Promise<void>
+}
+
+export function openUsageDialog(api: TuiPluginApi, options: UsageDialogOptions): void {
   api.ui.dialog.setSize("medium")
   api.ui.dialog.replace(() => (
     <AccountsPanel
       api={api}
-      accounts={accounts}
-      activeId={activeId}
-      state={state}
-      onSwitch={(id) => void onSwitch(id)}
-      onDelete={(id) => void onDelete(id)}
-      onToggleExclude={(id, next) => void onToggleExclude(id, next)}
+      accounts={options.accounts}
+      activeId={options.activeId}
+      openaiAccounts={options.openaiAccounts}
+      openaiActiveId={options.openaiActiveId}
+      state={options.state}
+      onSwitch={(id) => void options.onSwitch(id)}
+      onOpenaiSwitch={(id) => void options.onOpenaiSwitch(id)}
+      onDelete={(id) => void options.onDelete(id)}
+      onToggleExclude={(id, next) => void options.onToggleExclude(id, next)}
     />
   ))
 }
