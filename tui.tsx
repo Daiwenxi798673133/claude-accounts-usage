@@ -63,13 +63,13 @@ const tui: TuiPlugin = async (api) => {
       await autoCapture()
       const { results } = await collectAllUsage({
         isSessionRunning: autoSwitch.isSessionRunning,
-        onPartial: (results) => setState((prev) => ({ ...prev, loading: true, results, updatedAt: Date.now() })),
+        onPartial: (results) => setState((prev) => ({ ...prev, loading: true, results, updatedAt: Date.now(), error: undefined })),
       })
       autoSwitch.setUsageCache(results)
       setState((prev) => ({ ...prev, loading: false, results, updatedAt: Date.now(), error: undefined }))
     } catch (error) {
       log.warn("tui:refresh-usage-fail", { error: message(error) })
-      setState((prev) => ({ ...prev, loading: false, results: prev.results, error: message(error) }))
+      setState((prev) => ({ ...prev, loading: false, results: prev.results, updatedAt: undefined, error: message(error) }))
     }
     const openai = await openaiPending
     setState((prev) => ({ ...prev, openai }))
