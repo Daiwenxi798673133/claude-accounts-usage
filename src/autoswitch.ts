@@ -1,5 +1,5 @@
 import type { TuiPluginApi } from "@opencode-ai/plugin/tui"
-import { loadAccounts, readActiveId, type AccountsFile, type StoredAccount } from "./accounts.ts"
+import { accountsOf, loadAccounts, readActiveId, type AccountsFile, type StoredAccount } from "./accounts.ts"
 import { log, redactHeaders, redactBody, diagnosticHeaders } from "./logger.ts"
 import { openExhaustedAlert } from "./dialogs.tsx"
 import { latestTurn } from "./turn.ts"
@@ -174,7 +174,8 @@ export function installAutoSwitch(api: TuiPluginApi): AutoSwitchController {
   // stalled sessions (below).
   async function announceRecovery(id: string): Promise<void> {
     const file = await loadAccounts()
-    const account = file.accounts.find((item) => item.id === id)
+    // INV-P1: this path switches into the anthropic slot, so resolve the id inside that pool only.
+    const account = accountsOf(file, "anthropic").find((item) => item.id === id)
     cooldown.delete(id)
     persistCooldown()
     if (!account) return
@@ -183,7 +184,7 @@ export function installAutoSwitch(api: TuiPluginApi): AutoSwitchController {
     // are never auto-switched into — they just rejoin manual selection silently.
     if (stalledSessions.size === 0 || account.excluded) return
     try {
-      await switchToAccount(id)
+      await switchToAccount(id, "anthropic")
       log.info("autoswitch:recover-resume", { id, sessions: stalledSessions.size })
       api.ui.toast({
         variant: "warning",
@@ -400,7 +401,12 @@ export function installAutoSwitch(api: TuiPluginApi): AutoSwitchController {
 
   function pickNext(file: AccountsFile, tried: Set<string>, activeId?: string): StoredAccount | undefined {
     const now = Date.now()
-    const candidates = file.accounts.filter(
+    // INV-P1: auto-switch is ANTHROPIC-only — the pick is handed to switchToAccount, which writes
+    // auth.json's `anthropic` entry. A provider-blind pool would file a ChatGPT refresh token
+    // there and break BOTH accounts at once, so the candidate list AND the round-robin order below
+    // must come from accountsOf (never `provider === "anthropic"`, which drops legacy records).
+    const pool = accountsOf(file, "anthropic")
+    const candidates = pool.filter(
       (account) => account.id !== activeId && !tried.has(account.id) && !isCooled(account.id, now) && !account.excluded && !account.needsReauth,
     )
     if (candidates.length === 0) {
@@ -413,7 +419,7 @@ export function installAutoSwitch(api: TuiPluginApi): AutoSwitchController {
     if (cacheFresh) {
       picked = [...candidates].sort((a, b) => score(usageCache.byId.get(a.id)) - score(usageCache.byId.get(b.id)))[0]
     } else {
-      const order = file.accounts.map((account) => account.id)
+      const order = pool.map((account) => account.id)
       const start = activeId ? order.indexOf(activeId) : -1
       for (let offset = 1; offset <= order.length; offset++) {
         const id = order[(start + offset + order.length) % order.length]
@@ -430,14 +436,18 @@ export function installAutoSwitch(api: TuiPluginApi): AutoSwitchController {
 
   function standDown(file: AccountsFile): void {
     const now = Date.now()
-    const times = file.accounts
+    // INV-P1: both the countdown and "how many accounts exist" are ANTHROPIC facts. A mixed pool
+    // inflates the count and lets a ChatGPT record's cooldown deadline become the recovery time
+    // this alert promises the user.
+    const pool = accountsOf(file, "anthropic")
+    const times = pool
       .map((account) => cooldown.get(account.id))
       .filter((until): until is number => typeof until === "number" && until > now)
     const soonest = times.length > 0 ? Math.min(...times) : undefined
     const message = soonest
       ? `所有账号都已达额度上限，约 ${fmtDuration(soonest - now)} 后恢复`
       : "所有账号都已达额度上限"
-    log.warn("autoswitch:standdown", { accounts: file.accounts.length, soonest })
+    log.warn("autoswitch:standdown", { accounts: pool.length, soonest })
     api.ui.toast({ variant: "error", message })
     openExhaustedAlert(api, soonest ? soonest - now : undefined)
   }
@@ -448,16 +458,19 @@ export function installAutoSwitch(api: TuiPluginApi): AutoSwitchController {
     const file = await loadAccounts()
     const tried = attempted.get(sessionID) ?? new Set<string>()
     attempted.set(sessionID, tried)
-    if (file.accounts.length <= 1) {
+    // INV-P1: the "nothing to switch to" fast path and the retry bound are ANTHROPIC counts; a
+    // ChatGPT record must never fake a spare Claude account here.
+    const pool = accountsOf(file, "anthropic")
+    if (pool.length <= 1) {
       standDown(file)
       return false
     }
 
-    for (let i = 0; i < file.accounts.length; i++) {
+    for (let i = 0; i < pool.length; i++) {
       const next = pickNext(file, tried, activeId)
       if (!next) break
       try {
-        const account = await switchToAccount(next.id)
+        const account = await switchToAccount(next.id, "anthropic")
         tried.add(next.id)
         lastSwitch = { id: account.id, sessionID, at: Date.now() }
         log.info("autoswitch:switched", { from: labelOf(file, activeId), to: account.label })

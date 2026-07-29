@@ -604,6 +604,58 @@ writeAccounts({ version: 1, activeId: "up0", openaiActiveId: "oKeep", accounts: 
   }
 }
 
+// ---- INV-P1: the anthropic slot refuses a cross-provider target, and the anthropic usage
+// collect never lets one reach a request builder. Both fixtures give the ChatGPT record an
+// EXPIRED token, so a provider-blind path POSTs its refresh to Anthropic's TOKEN_URL and the
+// leak shows up as a nonzero \`posts\` count.
+const oaRec = (accountId, refresh, expires) => ({ id: "openai:" + accountId, label: "OA-" + accountId, refresh, access: accountId + "-a", expires, provider: "openai", accountId })
+
+reset("ok"); writeAuth(oauth("gA-auth-a", "gA-auth-r", future()))
+writeAccounts({ version: 1, activeId: "gA", openaiActiveId: "openai:acct-G", accounts: [
+  { id: "gA", label: "GA", refresh: "gA-r", access: "gA-a", expires: future() },
+  { id: "gB", label: "GB", refresh: "gB-r", access: "gB-a", expires: future() },
+  oaRec("acct-G", "oG-r", past()),
+] })
+{
+  const authBefore = readFileSync(authPath, "utf8")
+  let threw = false
+  let msg
+  try { await switchToAccount("openai:acct-G") } catch (e) { threw = true; msg = e?.message }
+  const authAfterWrong = readFileSync(authPath, "utf8")
+  const stillOpenai = readAccounts().accounts.find((a) => a.id === "openai:acct-G")
+  // The explicit-argument path a post-wave caller must use, proving the guard passes an
+  // in-provider target through unchanged.
+  let explicitThrew = false
+  try { await switchToAccount("gB", "anthropic") } catch { explicitThrew = true }
+  results.sw_provider = {
+    threw, msg, posts,
+    authUnchanged: authAfterWrong === authBefore,
+    openaiRefresh: stillOpenai?.refresh,
+    openaiActiveId: readAccounts().openaiActiveId,
+    explicitThrew,
+    activeId: readAccounts().activeId,
+    authRefresh: readAuth()?.refresh,
+  }
+}
+
+reset("ok"); usageBody = { five_hour: { utilization: 12, resets_at: bodyFuture() } }
+writeAuth(oauth("cxA-auth-a", "cxA-auth-r", future()))
+writeAccounts({ version: 1, activeId: "cxA", openaiActiveId: "openai:acct-X", accounts: [
+  { id: "cxA", label: "CXA", refresh: "cxA-r", access: "cxA-a", expires: future() },
+  oaRec("acct-X", "oX-r", past()),
+  { id: "cxB", label: "CXB", refresh: "cxB-r", access: "cxB-a", expires: future() },
+] })
+{
+  const res = await collectAllUsage({ isSessionRunning: () => false })
+  const ox = readAccounts().accounts.find((a) => a.id === "openai:acct-X")
+  results.collect_openai = {
+    posts, usageFetches, refreshInputs: [...refreshInputs],
+    ids: res.results.map((row) => row.id),
+    openaiRefresh: ox?.refresh,
+    openaiFlagged: ox?.needsReauth === true,
+  }
+}
+
 writeFileSync(OUT, JSON.stringify(results))
 test("acquireActiveAccess scenarios executed", () => {})
 `
@@ -703,6 +755,7 @@ type Results = {
   scoped_fable: { scoped: Array<{ label: string; utilization: number; resets_at?: string }> | null; sevenDayOpus: unknown; hasFiveHour: boolean }
   prov_legacy: ProvLegacyRow; prov_mixed: ProvMixedRow; prov_empty: ProvEmptyRow
   prov_active: ProvActiveRow; prov_upsert: ProvUpsertRow
+  sw_provider: SwProviderRow; collect_openai: CollectOpenaiRow
 }
 type ProvLegacyRow = {
   providers: string[]
@@ -731,6 +784,25 @@ type ProvActiveRow = {
   afterOpenaiClear: { activeId?: string; openaiActiveId: string | null }
 }
 type ProvUpsertRow = { activeId?: string; openaiActiveId?: string; newProvider: string | null }
+type SwProviderRow = {
+  threw: boolean
+  msg?: string
+  posts: number
+  authUnchanged: boolean
+  openaiRefresh?: string
+  openaiActiveId?: string
+  explicitThrew: boolean
+  activeId?: string
+  authRefresh?: string
+}
+type CollectOpenaiRow = {
+  posts: number
+  usageFetches: number
+  refreshInputs: string[]
+  ids: string[]
+  openaiRefresh?: string
+  openaiFlagged: boolean
+}
 
 const runnerDir = mkdtempSync(join(tmpdir(), "cau-parent-"))
 const runnerPath = join(runnerDir, "runner.test.ts")
@@ -1371,4 +1443,33 @@ test("P6:upsertAccount 行为不变 —— 仍写 activeId、保留 openaiActive
   expect(r.prov_upsert.activeId).toBe("up1")
   expect(r.prov_upsert.openaiActiveId).toBe("oKeep")
   expect(r.prov_upsert.newProvider).toBeNull()
+})
+
+// INV-P1 structural guard: without it the ChatGPT record's EXPIRED token would be refreshed at
+// Anthropic's TOKEN_URL (posts=1) and then written into auth.json's anthropic entry.
+test("X5:switchToAccount 收到 ChatGPT 账号 id → 抛错,零 TOKEN_URL 请求,auth.json 与该记录都不变", () => {
+  expect(r.sw_provider.threw).toBe(true)
+  expect(r.sw_provider.msg).toBe("该账号与目标 provider 不一致,拒绝写入 Claude 登录态")
+  expect(r.sw_provider.posts).toBe(0)
+  expect(r.sw_provider.authUnchanged).toBe(true)
+  expect(r.sw_provider.openaiRefresh).toBe("oG-r")
+  expect(r.sw_provider.openaiActiveId).toBe("openai:acct-G")
+})
+
+test("X5b:显式传 \"anthropic\" 的调用照旧切号 —— 守卫只拦跨 provider,不拦同 provider", () => {
+  expect(r.sw_provider.explicitThrew).toBe(false)
+  expect(r.sw_provider.activeId).toBe("gB")
+  expect(r.sw_provider.authRefresh).toBe("gB-r")
+})
+
+// The cross-vendor disclosure this wave closes: a ChatGPT refresh token POSTed to
+// platform.claude.com. Asserted as a request COUNT — the only shape that proves nothing left the
+// process — plus the 400's side effect (needsReauth on a perfectly healthy account).
+test("X6:collectAllUsage 对 ChatGPT 记录零网络请求 —— 不刷 token、不查用量、不标 needsReauth、不进结果行", () => {
+  expect(r.collect_openai.posts).toBe(0)
+  expect(r.collect_openai.refreshInputs).toEqual([])
+  expect(r.collect_openai.ids).toEqual(["cxA", "cxB"])
+  expect(r.collect_openai.usageFetches).toBe(2)
+  expect(r.collect_openai.openaiRefresh).toBe("oX-r")
+  expect(r.collect_openai.openaiFlagged).toBe(false)
 })

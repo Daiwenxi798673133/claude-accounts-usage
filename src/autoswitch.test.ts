@@ -1,4 +1,6 @@
 import { expect, test, mock } from "bun:test"
+import { readFileSync } from "node:fs"
+import { join } from "node:path"
 import type { TuiPluginApi } from "@opencode-ai/plugin/tui"
 
 type AccountsState = { accounts: Array<Record<string, unknown>>; activeId?: string }
@@ -10,6 +12,11 @@ const defaultAccounts = (): AccountsState => ({
   activeId: "acc1",
 })
 let accountsOverride: AccountsState | undefined
+// accountsOf comes from the REAL module (snapshotted before the stub is registered, the
+// lockfile.test.ts pattern) rather than being re-implemented here: a second copy of the
+// "absent provider ⇒ anthropic" rule could drift from the real one, and these tests would
+// then lock the copy instead of the shipped behaviour.
+const { accountsOf } = await import("./accounts.ts")
 // This process-global stub is what every later test file links against (see usage.test.ts
 // header), so it must expose every accounts.ts export those files' import graphs touch —
 // readAuthOpenai is unused here, but omitting it breaks openai-usage.ts at link time.
@@ -17,6 +24,7 @@ mock.module("./accounts.ts", () => ({
   loadAccounts: async () => accountsOverride ?? defaultAccounts(),
   readActiveId: async () => (accountsOverride ?? defaultAccounts()).activeId,
   readAuthOpenai: async () => undefined,
+  accountsOf,
 }))
 const switchCalls: string[] = []
 const accountLabel = (id: string) => (id === "acc2" ? "B" : id === "acc3" ? "C" : "A")
@@ -44,7 +52,12 @@ type Toast = { variant?: string; message: string }
 type Handler = (event: { id: string; properties: Record<string, unknown> }) => void
 
 // `messages` override models sessions whose provider is not a confirmed anthropic one.
-function setup(failedParts: unknown[], opts: { messages?: Array<Record<string, unknown>> } = {}) {
+// `cooldownKv` seeds the PERSISTED cooldown snapshot, i.e. cooldowns this process inherited
+// from an earlier run rather than observed itself.
+function setup(
+  failedParts: unknown[],
+  opts: { messages?: Array<Record<string, unknown>>; cooldownKv?: Record<string, number> } = {},
+) {
   const handlers = new Map<string, Handler>()
   const toasts: Toast[] = []
   const calls = { abort: 0, revert: [] as unknown[], promptAsync: [] as unknown[] }
@@ -91,7 +104,7 @@ function setup(failedParts: unknown[], opts: { messages?: Array<Record<string, u
       },
       part: (id: string) => parts[id] ?? [],
     },
-    kv: { get: () => ({}), set: (_key: string, value: Record<string, number>) => (kv.snapshot = value) },
+    kv: { get: () => opts.cooldownKv ?? {}, set: (_key: string, value: Record<string, number>) => (kv.snapshot = value) },
   } as unknown as TuiPluginApi
 
   const controller = installAutoSwitch(api)
@@ -1141,4 +1154,122 @@ test("P4:INV-1 守卫 — 已知会话转空闲后,provider 未知的新会话�
   fireStatus(handlers, "busy", "s2")
   expect(controller.isSessionRunning()).toBe(true)
   controller.dispose()
+})
+
+// A ChatGPT record living in the SAME pool file — exactly what the openai capture wave writes.
+// The id keeps openai-slot.ts's namespace prefix so a cross-provider pick is unmistakable.
+const openaiRec = (accountId: string) => ({ id: `openai:${accountId}`, label: `OA-${accountId}`, provider: "openai", accountId })
+
+test("X1:混合池 + 用量缓存新鲜(按分数选号)→ 只在 anthropic 记录里挑,零用量的 ChatGPT 记录绝不被选中", async () => {
+  switchCalls.length = 0
+  accountsOverride = {
+    accounts: [{ id: "acc1", label: "A" }, openaiRec("acct-Z"), { id: "acc2", label: "B" }],
+    activeId: "acc1",
+  }
+  try {
+    const { handlers, controller } = setup([{ type: "tool", tool: "read", state: { status: "completed" } }])
+    // The ChatGPT row is the emptiest by score, so a provider-blind sort puts it first.
+    controller.setUsageCache([
+      usageEntry("openai:acct-Z", { five_hour: { utilization: 0, resets_at: isoIn(60_000) } }),
+      usageEntry("acc2", { five_hour: { utilization: 90, resets_at: isoIn(60_000) } }),
+    ])
+    fireRetry(handlers, "evt-X1-mixed-score")
+    await flush(() => switchCalls.length > 0)
+    expect(switchCalls[0]).toBe("acc2")
+    expect(switchCalls.some((id) => id.startsWith("openai:"))).toBe(false)
+    controller.dispose()
+  } finally {
+    accountsOverride = undefined
+  }
+})
+
+// End-to-end lock on the shipped bug: it takes BOTH provider-blind sites (candidate filter and
+// order) to fail here, because an anthropic-only order already skips the ChatGPT id even when the
+// candidate list still contains it. X2b below is the single-site lock for this same branch.
+test("X2:混合池 + 无用量缓存(轮询兜底)→ 轮到紧邻当前号的 ChatGPT 记录时跳过,切到下一个 anthropic 号", async () => {
+  switchCalls.length = 0
+  accountsOverride = {
+    accounts: [{ id: "acc1", label: "A" }, openaiRec("acct-Z"), { id: "acc2", label: "B" }],
+    activeId: "acc1",
+  }
+  try {
+    // No setUsageCache ⇒ cacheFresh false ⇒ the round-robin branch, and the ChatGPT record sits
+    // exactly one step after the active account.
+    const { handlers, controller } = setup([{ type: "tool", tool: "read", state: { status: "completed" } }])
+    fireRetry(handlers, "evt-X2-mixed-roundrobin")
+    await flush(() => switchCalls.length > 0)
+    expect(switchCalls[0]).toBe("acc2")
+    expect(switchCalls.some((id) => id.startsWith("openai:"))).toBe(false)
+    controller.dispose()
+  } finally {
+    accountsOverride = undefined
+  }
+})
+
+// The round-robin branch's OTHER exit: when the order yields no match, `picked` stays at
+// candidates[0]. With a blind candidate list that default IS the ChatGPT record — the one shape
+// where an anthropic-only order cannot save us. acc2 is excluded so a real anthropic candidate
+// exists for the count gate but none is selectable.
+test("X2b:轮询兜底且无可选 anthropic 号 → standDown,绝不退化成 candidates[0] 的 ChatGPT 记录", async () => {
+  switchCalls.length = 0
+  dialogCalls.exhausted.length = 0
+  accountsOverride = {
+    accounts: [{ id: "acc1", label: "A" }, openaiRec("acct-Z"), { id: "acc2", label: "B", excluded: true }],
+    activeId: "acc1",
+  }
+  try {
+    const { handlers, calls, controller } = setup([{ type: "tool", tool: "read", state: { status: "completed" } }])
+    fireRetry(handlers, "evt-X2b-fallback-default")
+    await flush(() => dialogCalls.exhausted.length > 0)
+    expect(switchCalls.length).toBe(0)
+    expect(calls.promptAsync.length).toBe(0)
+    expect(dialogCalls.exhausted.length).toBe(1)
+    controller.dispose()
+  } finally {
+    accountsOverride = undefined
+  }
+})
+
+// The round-robin ORDER and doSwitch's two counts cannot be pinned behaviourally once the
+// candidate filter is provider-aware: deleting non-candidates from a cyclic order preserves the
+// cyclic order of what remains, and both counts are mere upper bounds on a loop pickNext already
+// gates. They stay load-bearing (they decide WHEN the exhausted alert fires and how many retries a
+// mixed pool buys), so lock them structurally — house precedent: usage.test.ts's
+// "autoCapture (c) body calls only lock-free fns".
+test("X3:pickNext / standDown / doSwitch 的候选池、轮询顺序与账号计数都不再直接读 file.accounts", () => {
+  const src = readFileSync(join(import.meta.dir, "autoswitch.ts"), "utf8")
+  const start = src.indexOf("  function pickNext(")
+  const end = src.indexOf("  function toInputParts(", start)
+  expect(start).toBeGreaterThan(0)
+  expect(end).toBeGreaterThan(start)
+  const region = src
+    .slice(start, end)
+    .split("\n")
+    .filter((line) => !line.trim().startsWith("//"))
+    .join("\n")
+  expect(region).not.toContain("file.accounts")
+  expect((region.match(/accountsOf\(file, "anthropic"\)/g) ?? []).length).toBe(3)
+})
+
+test("X4:standDown 的恢复倒计时只看 anthropic 记录的冷却,ChatGPT 记录更早的 reset 不参与", async () => {
+  switchCalls.length = 0
+  dialogCalls.exhausted.length = 0
+  accountsOverride = {
+    accounts: [{ id: "acc1", label: "A" }, openaiRec("acct-Z"), { id: "acc2", label: "B" }],
+    activeId: "acc1",
+  }
+  try {
+    // Cooldowns inherited from an earlier run: the ChatGPT record recovers far sooner, so a
+    // provider-blind Math.min would promise the user ITS deadline.
+    const { handlers, controller } = setup([{ type: "tool", tool: "read", state: { status: "completed" } }], {
+      cooldownKv: { acc2: Date.now() + 3_600_000, "openai:acct-Z": Date.now() + 60_000 },
+    })
+    fireRetry(handlers, "evt-X4-standdown-count")
+    await flush(() => dialogCalls.exhausted.length > 0)
+    expect(switchCalls.length).toBe(0)
+    expect((dialogCalls.exhausted[0] as unknown[])[1] as number).toBeGreaterThan(30 * 60_000)
+    controller.dispose()
+  } finally {
+    accountsOverride = undefined
+  }
 })

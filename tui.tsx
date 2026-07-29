@@ -1,6 +1,6 @@
 import { createSignal } from "solid-js"
 import type { TuiPlugin, TuiPluginModule } from "@opencode-ai/plugin/tui"
-import { loadAccounts, removeAccount, setAccountExcluded } from "./src/accounts.ts"
+import { accountsOf, loadAccounts, removeAccount, setAccountExcluded } from "./src/accounts.ts"
 import { autoCapture, collectAllUsage, retryFlaggedRefresh, switchToAccount } from "./src/usage.ts"
 import { fetchOpenaiUsage } from "./src/openai-usage.ts"
 import { installAutoSwitch } from "./src/autoswitch.ts"
@@ -93,15 +93,20 @@ const tui: TuiPlugin = async (api) => {
       onSelect: async () => {
         await autoCapture().catch((e) => log.debug("tui:autocapture-fail", { error: message(e) }))
         const file = await loadAccounts()
-        log.info("tui:usage-open", { accounts: file.accounts.length })
-        if (file.accounts.length === 0) {
+        // INV-P1: this list is the Claude page's rows, and its enter key calls switchToAccount —
+        // the anthropic-slot writer. A ChatGPT record reaching it would put an OpenAI refresh token
+        // in auth.json's `anthropic` entry. The ChatGPT page renders from its own fetchOpenaiUsage
+        // result and stays read-only, so it needs nothing from here.
+        const claudeAccounts = accountsOf(file, "anthropic")
+        log.info("tui:usage-open", { accounts: claudeAccounts.length })
+        if (claudeAccounts.length === 0) {
           api.ui.toast({ variant: "warning", message: "没有账号。请先用 ex-machina 登录 Claude" })
           return
         }
         setState((prev) => ({ ...prev, loading: true, error: undefined }))
         openUsageDialog(
           api,
-          file.accounts,
+          claudeAccounts,
           file.activeId,
           state,
           async (id) => {
@@ -118,7 +123,7 @@ const tui: TuiPlugin = async (api) => {
                   return
                 }
               }
-              const account = await switchToAccount(id)
+              const account = await switchToAccount(id, "anthropic")
               log.info("tui:switch-ok", { id })
               api.ui.toast({ variant: "success", message: `已切换到 ${account.label},下次对话生效` })
             } catch (error) {
