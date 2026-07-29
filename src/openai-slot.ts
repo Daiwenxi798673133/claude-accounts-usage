@@ -1,4 +1,5 @@
 import {
+  activeIdOf,
   applyToken,
   atomicWriteJson,
   getAuthJsonPath,
@@ -39,8 +40,10 @@ import { log } from "./logger.ts"
 //   stale bookkeeping is the exact failure mode that bricked accounts in farion1231/cc-switch.
 
 // Namespaces the store id so a captured ChatGPT account can never collide with the Anthropic
-// profile uuid an anthropic record uses as its own id.
-const OPENAI_ID_PREFIX = "openai:"
+// profile uuid an anthropic record uses as its own id. Exported because it is also the ONLY
+// machine-checkable link between a record's id and its accountId, which openai-keepalive.ts uses to
+// refuse a record whose two identities have drifted apart (see its accountid-drift refusal).
+export const OPENAI_ID_PREFIX = "openai:"
 
 type OpenaiSlotToken = AuthToken & { accountId: string }
 
@@ -108,22 +111,59 @@ async function commitSlot(token: OpenaiSlotToken, seenRefresh: string | undefine
   log.info("openai-slot:commit", { hasAccess: Boolean(token.access), expires: token.expires ?? 0 })
 }
 
-// Reads the slot and upserts its occupant into the store. A no-op that NEVER throws when
-// auth.json is missing, carries no `openai` entry, holds an api key, or holds an oauth entry
-// we cannot attribute — this runs from a background tick and must not be able to break it.
+// Reads the slot and upserts its occupant into the store. NEVER throws when auth.json is missing,
+// carries no `openai` entry, holds an api key, or holds an oauth entry we cannot attribute — this
+// runs from a background tick and must not be able to break it.
+//
+// It is NO LONGER a pure no-op on those shapes, and that is the point: every one of them means the
+// slot no longer holds what we believed was active, i.e. an eviction happened. The old early
+// returns walked past those cases before anything could stamp a quarantine clock, so an occupant
+// displaced by an `{type:"api"}` paste (or by a file we momentarily could not read) stayed frozen at
+// whenever it was last seen and became refreshable the moment that stamp aged out.
 // Caller MUST already hold withAuthLock.
 async function captureInLock(): Promise<StoredAccount | undefined> {
   const slot = await readAuthOpenai()
-  if (!slot) return undefined
   const file = await loadAccounts()
-  const record = absorbOpenaiSlot(file, slot)
-  if (!record) return undefined
+  const record = slot ? absorbOpenaiSlot(file, slot) : undefined
+  const believedId = activeIdOf(file, "openai")
+
+  // INV-O1, THE BROAD QUARANTINE. Fires whenever the occupant is not the record we believed was
+  // active — including when there is no attributable occupant AT ALL, which is what makes the
+  // unusable-slot shapes above stamp instead of slipping through.
+  //
+  // It stamps EVERY openai record, not only the one believedId names, and that is a deliberate
+  // policy choice. We see the slot only at discrete moments, so an account that took the slot and
+  // lost it again BETWEEN two of our observations is invisible to us and unstampable by name;
+  // quarantining the whole pool closes that entire CLASS of holes instead of the single instance we
+  // happened to witness. The cost is provably near zero: OPENAI_QUARANTINE_MS sits far below
+  // INACTIVE_REFRESH_THRESHOLD_MS, the threshold that gates refreshing at all, so a quarantined
+  // account is still refreshed while it holds 15+ minutes of validity — the quarantine can delay a
+  // refresh but never STARVE one. Weigh that against the failure mode being avoided: a PERMANENTLY
+  // DEAD account, on a path with zero real-machine coverage. Over-quarantining is the unambiguously
+  // safe direction, the same asymmetry this codebase already applies to cooldowns ("over-cooling
+  // only delays an account rejoining selection"). Do NOT narrow this back to believedId alone.
+  const evicted = believedId !== record?.id
+  if (evicted) {
+    const at = Date.now()
+    for (const item of file.accounts) if (providerOf(item) === "openai") item.lastActiveAt = at
+  }
+
+  if (!record) {
+    // openaiActiveId is deliberately LEFT ALONE rather than cleared: while the slot stays unusable
+    // every capture re-quarantines the pool, which starves keepalive instead of risking it. That
+    // starvation is harmless — switchToOpenaiAccount hands an expired token over verbatim by
+    // design, because codex rotates it lazily on its very next request.
+    // A store with no openaiActiveId at all is untouched (evicted is false), so a virgin install
+    // and the anthropic-only fixtures stay byte-stable.
+    if (evicted) await saveAccounts(file)
+    return undefined
+  }
   // INV-O3: the slot is the truth, so bookkeeping follows the occupant here — never the
   // reverse. An occupant we did not put there (out-of-band `opencode auth login`, another
   // machine) is ADOPTED, not overwritten.
   setActiveIdOf(file, "openai", record.id)
   await saveAccounts(file)
-  log.info("openai-slot:captured", { id: record.id, label: record.label })
+  log.info("openai-slot:captured", { id: record.id, label: record.label, evicted })
   return record
 }
 

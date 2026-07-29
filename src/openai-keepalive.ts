@@ -10,6 +10,7 @@ import {
 } from "./accounts.ts"
 import { INACTIVE_REFRESH_THRESHOLD_MS, OPENAI_KEEPALIVE_ENABLED, OPENAI_QUARANTINE_MS } from "./constants.ts"
 import { log } from "./logger.ts"
+import { OPENAI_ID_PREFIX } from "./openai-slot.ts"
 import { OpenaiRefreshFailedError, OpenaiRefreshRevokedError, refreshOpenaiToken } from "./openai-token.ts"
 
 // KEEP-ALIVE REFRESH OF INACTIVE CHATGPT ACCOUNTS — the highest-risk path in this plugin. Read the
@@ -42,6 +43,7 @@ export type OpenaiKeepaliveSkip =
   | "not-found"
   | "not-openai"
   | "no-account-id"
+  | "accountid-drift"
   | "slot-occupant"
   | "quarantine"
   | "needs-reauth"
@@ -91,6 +93,17 @@ function refuse(account: StoredAccount, slot: OpenaiOauth | undefined, now: numb
   // requires an accountId, and switchToOpenaiAccount refuses a target without one), so refusing
   // costs no real coverage and removes the whole class. Never relax this to "warn and continue".
   if (!account.accountId) return "no-account-id"
+  // INV-O1 rests on account.accountId being HONEST, and this is the one place that can check it
+  // cheaply: absorbOpenaiSlot keys every record it creates as `openai:<accountId>` and never
+  // rewrites accountId afterwards, so a record whose id and accountId disagree has had one of the
+  // two changed behind the other's back. Why a DRIFTED-but-present accountId is lethal rather than
+  // merely untidy: if such a record's refresh is a STALE tip of the OCCUPANT's family, it defeats
+  // both halves of the slot comparison at once (the accountId differs, and a stale tip differs from
+  // the current one) — and revocation is FAMILY-scoped, so POSTing it kills the live occupant.
+  // RESIDUAL that cannot be closed from here: a record created with an accountId that never matched
+  // its chain in the first place would still pass. Nothing can produce one today, and keeping it
+  // that way is exactly why the refresh below deliberately does not write fresh.accountId.
+  if (account.id !== `${OPENAI_ID_PREFIX}${account.accountId}`) return "accountid-drift"
   // Slot absent ⇒ nothing for codex to refresh, so every stored chain is ours alone. A
   // `{type:"api"}` entry also reads as absent (readAuthOpenai narrows to oauth) and that is
   // correct: a pasted API key has no refresh chain at all.
@@ -164,8 +177,18 @@ export async function keepOpenaiAccountFresh(id: string): Promise<OpenaiKeepaliv
       // only tokens nobody holds, so it cannot deepen the loss.
       const fresh = await refreshOpenaiToken(account.refresh)
       // applyToken, never a spread-merge: it clears needsReauth atomically with the token write.
-      // fresh.accountId is deliberately NOT written — a keepalive must not re-key a record's
-      // identity (its `id` is derived from accountId, so the two would silently disagree).
+      //
+      // fresh.accountId is deliberately NOT written, and this is a SAFETY rule, not tidiness. INV-O1
+      // depends on account.accountId being HONEST: a record whose accountId is present but WRONG,
+      // holding a stale tip of the slot occupant's family, satisfies both halves of the slot
+      // comparison (accountId differs; a stale tip differs from the current one) and would be
+      // POSTed — and because `refresh_token_reused` revokes the whole FAMILY, that POST kills the
+      // live occupant, not just this record. The `accountid-drift` refusal above is the structural
+      // half of the defence; this is the other half, because it is what keeps drift from arising in
+      // the first place. Writing accountId here would ALSO desynchronise the record from its own id
+      // (absorbOpenaiSlot keys records by `openai:<accountId>`), which is precisely the state that
+      // refusal detects. Any future wave that starts writing accountId from a refresh response
+      // reopens this path — do not.
       applyToken(account, fresh)
       await saveAccounts(file)
       log.info("openai-keepalive:refreshed", { id, label: account.label, expires: fresh.expires })

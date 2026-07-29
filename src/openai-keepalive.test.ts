@@ -48,6 +48,7 @@ const writeAuthRaw = (obj) => writeFileSync(authPath, JSON.stringify(obj))
 const dropAuth = () => { try { unlinkSync(authPath) } catch {} }
 const writeAccounts = (obj) => writeFileSync(accountsPath, JSON.stringify(obj))
 const accountsText = () => readFileSync(accountsPath, "utf8")
+const authText = () => { try { return readFileSync(authPath, "utf8") } catch { return "<absent>" } }
 const readAccounts = () => JSON.parse(accountsText())
 const rec = (id) => readAccounts().accounts.find((item) => item.id === id)
 // A ChatGPT record that satisfies EVERY INV-O1 term, so each scenario below breaks exactly the one
@@ -95,7 +96,7 @@ globalThis.fetch = (async (input, init) => {
 const { keepOpenaiAccountFresh } = await import(join(SRC, "openai-keepalive.ts"))
 const { keeperTick } = await import(join(SRC, "keeper.ts"))
 const { withAuthLock } = await import(join(SRC, "accounts.ts"))
-const { switchToOpenaiAccount } = await import(join(SRC, "openai-slot.ts"))
+const { captureOpenaiSlot, switchToOpenaiAccount } = await import(join(SRC, "openai-slot.ts"))
 
 const reset = (nextMode) => { fetches = 0; openaiPosts = 0; postedRefresh = []; mode = nextMode ?? "ok"; slowMs = 0; steal = undefined }
 // Always "a session is running", so keepActiveFresh never self-refreshes an anthropic chain and the
@@ -106,9 +107,14 @@ const results = {}
 
 // ---- THE FLAG GATE. Identical fixture in both children: one stale ChatGPT account, no slot at all
 // (so capture is a no-op and the anthropic pass has nothing to do). Flag off ⇒ literally nothing.
+// openaiActiveId is deliberately UNSET here. captureOpenaiSlot is NOT flag-gated, and it now starts a
+// quarantine clock whenever the slot does not hold the record openaiActiveId names — so a store that
+// named an absent occupant would have capture itself mutate the file and quarantine acct-B, masking
+// the very thing KA1/KA2 measure. With the field unset there is nothing to evict, capture is a true
+// no-op, and the only variable left is the flag.
 const seedGate = () => {
   dropAuth()
-  writeAccounts({ version: 1, openaiActiveId: "openai:acct-A", accounts: [oaRec("acct-B", "oa-B-r")] })
+  writeAccounts({ version: 1, accounts: [oaRec("acct-B", "oa-B-r")] })
 }
 reset(); seedGate()
 {
@@ -319,6 +325,122 @@ if (FLAG) {
     results.not_stale = { skipped: out.skipped, missingSkip: missing.skipped, openaiPosts }
   }
 
+  // ---- THE OUT-OF-BAND EVICTION. X is what openaiActiveId names and its quarantine expired long
+  // ago; the slot is then taken over by Y WITHOUT any switchToOpenaiAccount call — exactly what
+  // \`opencode auth login\` in another terminal, or another instance's swap, does. Nothing else in the
+  // system would ever stamp X, so unless capture starts X's quarantine clock at the moment it
+  // NOTICES the eviction, the very next tick refreshes a chain codex may still have a request in
+  // flight on. These two scenarios live here rather than in openai-slot.test.ts because the property
+  // that matters is not the stamp, it is the POST the stamp prevents.
+  const OLD_STAMP = 1_000_000
+  results.constants = {
+    quarantine: realConstants.OPENAI_QUARANTINE_MS,
+    tick: realConstants.KEEPALIVE_TICK_MS,
+    threshold: realConstants.INACTIVE_REFRESH_THRESHOLD_MS,
+  }
+  reset()
+  writeAuthRaw({ openai: oa("oa-Y-a", "oa-Y-r", soon(), "acct-Y") })
+  writeAccounts({ version: 1, openaiActiveId: "openai:acct-X", accounts: [
+    oaRec("acct-X", "oa-X-r"),
+    oaRec("acct-Y", "oa-Y-r-stale"),
+    // A bystander: NEITHER the occupant nor the record openaiActiveId names. Left near-expiry on
+    // purpose, so the ONLY thing that can keep it out of the tick's POST list is the broad
+    // quarantine — under the evictee-only policy it would be refreshed.
+    oaRec("acct-Z", "oa-Z-r", { lastActiveAt: OLD_STAMP }),
+  ] })
+  {
+    const captured = await captureOpenaiSlot()
+    const stampedAt = rec("openai:acct-X").lastActiveAt
+    await tick()
+    results.oob_eviction = {
+      capturedId: captured.id,
+      openaiActiveId: readAccounts().openaiActiveId,
+      xStampFresh: Date.now() - stampedAt < QUARANTINE_MS,
+      xStampAgeMs: Date.now() - stampedAt,
+      zStampFresh: Date.now() - rec("openai:acct-Z").lastActiveAt < QUARANTINE_MS,
+      openaiPosts, posted: [...postedRefresh],
+      xRefresh: rec("openai:acct-X").refresh,
+      zRefresh: rec("openai:acct-Z").refresh,
+    }
+  }
+
+  // ---- 甲, THE MIDDLE OCCUPANT. The slot really moves three times with only ONE observation after
+  // them all: X (what we believe is active) → Y → Z. Y both took and lost the slot between two of our
+  // looks, so no by-name rule can reach it — X is stamped as the record openaiActiveId names, Z as
+  // the occupant, and only the BROAD quarantine covers Y. This is the structural class the
+  // evictee-only policy cannot close, not a second instance of KA20.
+  reset()
+  writeAccounts({ version: 1, openaiActiveId: "openai:acct-X2", accounts: [
+    oaRec("acct-X2", "oa-X2-r"),
+    oaRec("acct-Y2", "oa-Y2-r"),
+    oaRec("acct-Z2", "oa-Z2-r"),
+  ] })
+  writeAuthRaw({ openai: oa("oa-X2-a", "oa-X2-r", soon(), "acct-X2") })
+  writeAuthRaw({ openai: oa("oa-Y2-a", "oa-Y2-r", soon(), "acct-Y2") })
+  writeAuthRaw({ openai: oa("oa-Z2-a", "oa-Z2-r", soon(), "acct-Z2") })
+  {
+    await captureOpenaiSlot()
+    const yStamp = rec("openai:acct-Y2").lastActiveAt
+    await tick()
+    results.middle_occupant = {
+      yStampFresh: Date.now() - yStamp < QUARANTINE_MS,
+      openaiPosts, posted: [...postedRefresh],
+      yRefresh: rec("openai:acct-Y2").refresh,
+      xRefresh: rec("openai:acct-X2").refresh,
+      openaiActiveId: readAccounts().openaiActiveId,
+    }
+  }
+
+  // ---- 乙, EVERY UNUSABLE SLOT SHAPE IS AN EVICTION. The api-key paste is the headline (commitSlot
+  // refuses to overwrite such an entry, so it can sit in the slot indefinitely), but a missing file, a
+  // missing openai entry and an oauth entry we cannot attribute are the same eviction in different
+  // clothes — and all four used to return before anything could stamp anybody.
+  const unusableCase = async (setup) => {
+    reset()
+    writeAccounts({ version: 1, openaiActiveId: "openai:acct-U", accounts: [oaRec("acct-U", "oa-U-r", { lastActiveAt: OLD_STAMP })] })
+    setup()
+    const authBefore = authText()
+    let threw = false
+    let returned = "sentinel"
+    try { returned = await captureOpenaiSlot() } catch { threw = true }
+    const stamp = rec("openai:acct-U").lastActiveAt
+    await tick()
+    return {
+      threw, returnedUndefined: returned === undefined,
+      stampFresh: Date.now() - stamp < QUARANTINE_MS,
+      openaiPosts, posted: [...postedRefresh],
+      uRefresh: rec("openai:acct-U").refresh,
+      openaiActiveId: readAccounts().openaiActiveId,
+      authUnchanged: authText() === authBefore,
+    }
+  }
+  results.unusable_api = await unusableCase(() => writeAuthRaw({ openai: { type: "api", key: "sk-user-pasted-key" } }))
+  results.unusable_missing = await unusableCase(() => dropAuth())
+  results.unusable_no_entry = await unusableCase(() => writeAuthRaw({ anthropic: { type: "oauth", access: "a", refresh: "r", expires: future() } }))
+  results.unusable_unattributable = await unusableCase(() => writeAuthRaw({ openai: { type: "oauth", access: "x", refresh: "no-acct-id-r", expires: future() } }))
+
+  // ---- ...and the eviction stamp must NOT fire when there was no eviction: an occupant that IS
+  // already what openaiActiveId names gets stamped as the OCCUPANT (absorbOpenaiSlot's existing
+  // behaviour), and no OTHER record's stamp may move. Both bystander stamps are distinct literals so
+  // a fix that blindly stamps every record — or copies one record's stamp onto another — is caught.
+  reset()
+  writeAuthRaw({ openai: oa("oa-A-a", "oa-A-r", soon(), "acct-A") })
+  writeAccounts({ version: 1, openaiActiveId: "openai:acct-A", accounts: [
+    oaRec("acct-A", "oa-A-r-stale", { lastActiveAt: OLD_STAMP }),
+    oaRec("acct-B", "oa-B-r", { expires: future(), lastActiveAt: OLD_STAMP + 1 }),
+  ] })
+  {
+    await captureOpenaiSlot()
+    const a = rec("openai:acct-A")
+    results.stamp_scope = {
+      aStampFresh: Date.now() - a.lastActiveAt < QUARANTINE_MS,
+      aStampAgeMs: Date.now() - a.lastActiveAt,
+      bStamp: rec("openai:acct-B").lastActiveAt,
+      openaiActiveId: readAccounts().openaiActiveId,
+      openaiPosts,
+    }
+  }
+
   // ---- capture runs BEFORE the keepalive pass: by the time any decision is taken, the occupant's
   // record already holds the slot's CURRENT tip and a fresh stamp — and it is never POSTed.
   reset()
@@ -365,6 +487,42 @@ type OnResults = OffResults & {
   wrong_provider: { skipped?: string; openaiPosts: number; anthRefresh: string }
   not_stale: { skipped?: string; missingSkip?: string; openaiPosts: number }
   capture_first: { openaiPosts: number; aRefresh: string; aAccess: string; stampFresh: boolean }
+  oob_eviction: {
+    capturedId: string
+    openaiActiveId?: string
+    xStampFresh: boolean
+    xStampAgeMs: number
+    zStampFresh: boolean
+    openaiPosts: number
+    posted: string[]
+    xRefresh: string
+    zRefresh: string
+  }
+  stamp_scope: { aStampFresh: boolean; aStampAgeMs: number; bStamp: number; openaiActiveId?: string; openaiPosts: number }
+  middle_occupant: {
+    yStampFresh: boolean
+    openaiPosts: number
+    posted: string[]
+    yRefresh: string
+    xRefresh: string
+    openaiActiveId?: string
+  }
+  unusable_api: Unusable
+  unusable_missing: Unusable
+  unusable_no_entry: Unusable
+  unusable_unattributable: Unusable
+  constants: { quarantine: number; tick: number; threshold: number }
+}
+
+type Unusable = {
+  threw: boolean
+  returnedUndefined: boolean
+  stampFresh: boolean
+  openaiPosts: number
+  posted: string[]
+  uRefresh: string
+  openaiActiveId?: string
+  authUnchanged: boolean
 }
 
 const runnerDir = mkdtempSync(join(tmpdir(), "cau-ka-parent-"))
@@ -544,6 +702,75 @@ test("KA17:tick 里归档先跑 —— 占位者记录已带上槽位最新链�
   expect(r.capture_first.aRefresh).toBe("oa-A-r2")
   expect(r.capture_first.aAccess).toBe("oa-A-a2")
   expect(r.capture_first.stampFresh).toBe(true)
+})
+
+// The interleaving that used to defeat INV-O1, end to end. The stamp is only the mechanism; the
+// property is the POST that does not happen. Without the eviction stamp, X — a chain codex may still
+// have a request in flight on — is refreshed on the very next tick, and the replay revokes X's whole
+// token family. Note X is NOT evicted through switchToOpenaiAccount, which is the entire point: that
+// path already stamps its outgoing occupant, and an out-of-band swap is the case nothing else covers.
+test("KA20:带外换槽 —— 槽位被 Y 顶掉但 X 从未走过 switchToOpenaiAccount,capture 必须就地给 X 起隔离计时,使下一次 tick 绝不为 X 发 POST", () => {
+  expect(r.oob_eviction.capturedId).toBe("openai:acct-Y")
+  expect(r.oob_eviction.openaiActiveId).toBe("openai:acct-Y")
+  expect(r.oob_eviction.xStampFresh).toBe(true)
+  // The property that actually matters: X's chain was never touched.
+  expect(r.oob_eviction.posted).toEqual([])
+  expect(r.oob_eviction.openaiPosts).toBe(0)
+  expect(r.oob_eviction.xRefresh).toBe("oa-X-r")
+  // THE BROAD-QUARANTINE POLICY, and the inversion of this test's original assertion: a bystander is
+  // no longer left frozen at its old stamp, it is quarantined too. Z is near-expiry and is neither
+  // the occupant nor the record openaiActiveId names, so under the evictee-only policy it would have
+  // been POSTed here — that is the whole reason the assertion flipped.
+  expect(r.oob_eviction.zStampFresh).toBe(true)
+  expect(r.oob_eviction.zRefresh).toBe("oa-Z-r")
+})
+
+// 甲's structural case: an occupant that took AND lost the slot between two of our observations
+// cannot be reached by any by-name rule, so only quarantining the whole pool covers it.
+test("KA22:槽位在一次观测之间连换两手(X→Y→Z)—— 中间占位者 Y 无名可循,仍必须被隔离且下一次 tick 不为它发 POST", () => {
+  expect(r.middle_occupant.openaiActiveId).toBe("openai:acct-Z2")
+  expect(r.middle_occupant.yStampFresh).toBe(true)
+  expect(r.middle_occupant.posted).toEqual([])
+  expect(r.middle_occupant.openaiPosts).toBe(0)
+  expect(r.middle_occupant.yRefresh).toBe("oa-Y2-r")
+  expect(r.middle_occupant.xRefresh).toBe("oa-X2-r")
+})
+
+// 乙: capture is no longer a pure no-op on an unusable slot — each shape means the occupant was
+// evicted, and stamping nobody is what left it frozen and refreshable. auth.json itself must still be
+// untouched in every shape (an api key the user pasted is theirs, and a missing file stays missing).
+test("KA23:槽位变成 api key / 文件缺失 / 无 openai 条目 / 无法归属 —— 四种形态都算驱逐,被驱逐者进入隔离而非被冻结,且 auth.json 分毫不动", () => {
+  for (const row of [r.unusable_api, r.unusable_missing, r.unusable_no_entry, r.unusable_unattributable]) {
+    expect(row.threw).toBe(false)
+    expect(row.returnedUndefined).toBe(true)
+    expect(row.stampFresh).toBe(true)
+    expect(row.posted).toEqual([])
+    expect(row.openaiPosts).toBe(0)
+    expect(row.uRefresh).toBe("oa-U-r")
+    // Nothing attributable to adopt ⇒ bookkeeping is left as-is rather than cleared, which is what
+    // keeps the pool quarantined for as long as the slot stays unusable.
+    expect(row.openaiActiveId).toBe("openai:acct-U")
+    expect(row.authUnchanged).toBe(true)
+  }
+})
+
+// The coupling that used to be written down nowhere, now enforced. The lower bound is what stops a
+// raised tick from silently opening the eviction hole; the upper bound is what stops the quarantine
+// from starving a token instead of merely delaying it — worst case is one quarantine plus one tick,
+// because that is how long an evicted account waits before a tick can even look at it again.
+test("KA24:隔离窗口由 keeper tick 推导 —— 下界 ≥ 2 个 tick、上界 quarantine+tick < 刷新阈值,今日有效值仍是 10 分钟", () => {
+  expect(r.constants.quarantine).toBe(10 * 60_000)
+  expect(r.constants.quarantine).toBeGreaterThanOrEqual(2 * r.constants.tick)
+  expect(r.constants.quarantine + r.constants.tick).toBeLessThan(r.constants.threshold)
+})
+
+// The other side of the same fix: no eviction happened, so nothing beyond the occupant may be
+// stamped. A fix that stamped every record would pass KA20 and fail here.
+test("KA21:占位者本就是 openaiActiveId 指向的记录 → 它作为占位者被刷新时间戳,任何其它记录的时间戳一律不动", () => {
+  expect(r.stamp_scope.aStampFresh).toBe(true)
+  expect(r.stamp_scope.bStamp).toBe(1_000_001)
+  expect(r.stamp_scope.openaiActiveId).toBe("openai:acct-A")
+  expect(r.stamp_scope.openaiPosts).toBe(0)
 })
 
 // KA17 can only show that capture ran and the occupant survived, never the ORDER: with the accountId

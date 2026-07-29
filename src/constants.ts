@@ -35,15 +35,34 @@ export const TOKEN_EXPIRY_BUFFER_MS = 60_000
 // refresh cannot race it.
 export const INACTIVE_REFRESH_THRESHOLD_MS = 30 * 60_000
 
-// Quarantine window after an `openai` slot handover: the account that just LEFT the slot is
-// off-limits to any refresh of OURS for this long (INV-O1, enforced in wave 2b), because
-// codex may still have a request in flight that rotates the tip we just captured — and a
-// replayed refresh token answers `refresh_token_reused`, which revokes the whole family.
+// Token keeper: background keep-alive pass over INACTIVE accounts every tick (refresh only those
+// inside INACTIVE_REFRESH_THRESHOLD_MS of expiry). Declared HERE, ahead of the openai constants,
+// rather than beside WATCH_DEBOUNCE_MS where it used to live, because OPENAI_QUARANTINE_MS is now
+// DERIVED from it — see the derivation immediately below.
+export const KEEPALIVE_TICK_MS = 5 * 60_000
+
+// Quarantine window after an `openai` slot handover: an account that has left the slot — or that
+// merely MIGHT have, see captureInLock's broad quarantine — is off-limits to any refresh of OURS
+// for this long (INV-O1), because codex may still have a request in flight that rotates the tip we
+// just captured, and a replayed refresh token answers `refresh_token_reused`, which revokes the
+// whole family.
+//
 // DERIVATION: codex refreshes at fetch-wrapper ENTRY, so the real overlap is one token POST
-// round-trip (seconds). 10 min is conservative headroom and still far below
-// INACTIVE_REFRESH_THRESHOLD_MS (30 min), so quarantine can never STARVE a token — it is
-// still refreshed with 20+ minutes of validity left.
-export const OPENAI_QUARANTINE_MS = 10 * 60_000
+// round-trip (seconds); everything past that is deliberate headroom. The floor is expressed in
+// KEEPER TICKS rather than as a bare literal because the coupling is load-bearing and used to be
+// written down nowhere: we only observe the slot once per tick, so an occupant's stamp can already
+// be one full tick stale the moment it is evicted, and a quarantine shorter than a couple of ticks
+// would let a just-evicted account become refreshable before we ever look again. Raising
+// KEEPALIVE_TICK_MS now raises this window with it instead of silently opening that hole. The
+// literal keeps today's headroom if the tick is ever LOWERED, so the effective value stays 10 min.
+//
+// UPPER BOUND, enforced by test rather than clamped here (clamping would silently trade the
+// exclusion away): the worst-case delay before an evicted account is refreshed is
+// OPENAI_QUARANTINE_MS + one tick, so OPENAI_QUARANTINE_MS + KEEPALIVE_TICK_MS must stay strictly
+// below INACTIVE_REFRESH_THRESHOLD_MS or the quarantine could STARVE a token instead of merely
+// delaying it. Today: 10 + 5 < 30, so a delayed account is still refreshed with 15+ minutes of
+// validity in hand.
+export const OPENAI_QUARANTINE_MS = Math.max(10 * 60_000, 2 * KEEPALIVE_TICK_MS)
 
 // Keep-alive refresh of INACTIVE ChatGPT accounts ships DARK, and the reason is COVERAGE, not
 // doubt about the design: the maintainer has exactly ONE ChatGPT account, which therefore always
@@ -82,11 +101,9 @@ export const ACTIVE_WAIT_POLL_MS = 200
 // account switch / usage collect queued behind it — the timeout bounds that blast radius.
 export const NETWORK_TIMEOUT_MS = 15_000
 
-// Token keeper: background keep-alive pass over INACTIVE accounts every tick (refresh
-// only those inside INACTIVE_REFRESH_THRESHOLD_MS of expiry), plus an auth.json watcher
-// that re-captures the active chain tip on every ex-machina rotation so the tip is never
-// lost across an out-of-band switch (`opencode auth login`, restart).
-export const KEEPALIVE_TICK_MS = 5 * 60_000
+// auth.json watcher: re-captures the active chain tip on every ex-machina rotation so the tip is
+// never lost across an out-of-band switch (`opencode auth login`, restart). KEEPALIVE_TICK_MS is
+// declared further up, beside the quarantine window it now derives.
 export const WATCH_DEBOUNCE_MS = 500
 
 // Cross-process auth lock (src/lockfile.ts). Max legitimate hold = one network call bounded by
