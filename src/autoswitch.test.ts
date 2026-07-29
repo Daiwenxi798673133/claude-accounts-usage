@@ -10,9 +10,13 @@ const defaultAccounts = (): AccountsState => ({
   activeId: "acc1",
 })
 let accountsOverride: AccountsState | undefined
+// This process-global stub is what every later test file links against (see usage.test.ts
+// header), so it must expose every accounts.ts export those files' import graphs touch —
+// readAuthOpenai is unused here, but omitting it breaks openai-usage.ts at link time.
 mock.module("./accounts.ts", () => ({
   loadAccounts: async () => accountsOverride ?? defaultAccounts(),
   readActiveId: async () => (accountsOverride ?? defaultAccounts()).activeId,
+  readAuthOpenai: async () => undefined,
 }))
 const switchCalls: string[] = []
 const accountLabel = (id: string) => (id === "acc2" ? "B" : id === "acc3" ? "C" : "A")

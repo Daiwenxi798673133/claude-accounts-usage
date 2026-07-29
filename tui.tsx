@@ -2,6 +2,7 @@ import { createSignal } from "solid-js"
 import type { TuiPlugin, TuiPluginModule } from "@opencode-ai/plugin/tui"
 import { loadAccounts, removeAccount, setAccountExcluded } from "./src/accounts.ts"
 import { autoCapture, collectAllUsage, retryFlaggedRefresh, switchToAccount } from "./src/usage.ts"
+import { fetchOpenaiUsage } from "./src/openai-usage.ts"
 import { installAutoSwitch } from "./src/autoswitch.ts"
 import { installTokenKeeper } from "./src/keeper.ts"
 import { initLogger, log } from "./src/logger.ts"
@@ -52,18 +53,26 @@ const tui: TuiPlugin = async (api) => {
   }
 
   const refreshUsage = async () => {
+    // Kicked off first and awaited last so the ChatGPT call overlaps the Claude collect
+    // instead of delaying the panel; its failures stay inside its own result object.
+    const openaiPending = fetchOpenaiUsage().catch((error) => {
+      log.warn("tui:openai-usage-fail", { error: message(error) })
+      return undefined
+    })
     try {
       await autoCapture()
       const { results } = await collectAllUsage({
         isSessionRunning: autoSwitch.isSessionRunning,
-        onPartial: (results) => setState({ loading: true, results, updatedAt: Date.now() }),
+        onPartial: (results) => setState((prev) => ({ ...prev, loading: true, results, updatedAt: Date.now() })),
       })
       autoSwitch.setUsageCache(results)
-      setState({ loading: false, results, updatedAt: Date.now() })
+      setState((prev) => ({ ...prev, loading: false, results, updatedAt: Date.now(), error: undefined }))
     } catch (error) {
       log.warn("tui:refresh-usage-fail", { error: message(error) })
-      setState((prev) => ({ loading: false, results: prev.results, error: message(error) }))
+      setState((prev) => ({ ...prev, loading: false, results: prev.results, error: message(error) }))
     }
+    const openai = await openaiPending
+    setState((prev) => ({ ...prev, openai }))
   }
 
   void autoCapture().catch((e) => log.debug("tui:autocapture-fail", { error: message(e) }))

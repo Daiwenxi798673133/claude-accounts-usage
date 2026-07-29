@@ -4,12 +4,14 @@ import { useKeyboard } from "@opentui/solid"
 import type { TuiPluginApi } from "@opencode-ai/plugin/tui"
 import type { StoredAccount } from "./accounts.ts"
 import { NEEDS_REAUTH_ERROR, type AccountUsage, type UsageResponse, type UsageWindow } from "./usage.ts"
+import type { OpenaiUsage } from "./openai-usage.ts"
 
 export type UsageState = {
   loading: boolean
   results: AccountUsage[]
   updatedAt?: number
   error?: string
+  openai?: OpenaiUsage
 }
 
 function bar(util: number, width = 18): string {
@@ -127,6 +129,29 @@ function AccountRow(props: {
   )
 }
 
+function OpenaiSection(props: { api: TuiPluginApi; usage: OpenaiUsage }) {
+  const theme = () => props.api.theme.current
+  return (
+    <box flexDirection="column">
+      <box flexDirection="row" gap={1}>
+        <text fg={theme().text}>{props.usage.email ?? "已登录"}</text>
+        <Show when={props.usage.planType}>
+          <text fg={theme().textMuted}>{props.usage.planType}</text>
+        </Show>
+      </box>
+      <box flexDirection="column" paddingLeft={4}>
+        <Show when={props.usage.needsReauth}>
+          <text fg={theme().warning}>需重新登录(用 opencode auth login 重新登录 OpenAI)</text>
+        </Show>
+        <Show when={props.usage.error}>
+          <text fg={theme().error}>{props.usage.error}</text>
+        </Show>
+        <For each={props.usage.windows}>{(win) => <WindowRow api={props.api} name={win.label} win={win} />}</For>
+      </box>
+    </box>
+  )
+}
+
 function AccountsPanel(props: {
   api: TuiPluginApi
   accounts: StoredAccount[]
@@ -230,10 +255,11 @@ function AccountsPanel(props: {
     <box paddingTop={1} paddingBottom={1} paddingLeft={2} paddingRight={2} gap={1} flexDirection="column">
       <box flexDirection="row" justifyContent="space-between">
         <text fg={theme().text}>
-          <b>Claude 账号用量</b>
+          <b>账号用量</b>
         </text>
         <text fg={theme().textMuted}>↑↓ 选择 · enter 切换 · m 标记不自动切 · d 删除 · esc 关闭</text>
       </box>
+      <text fg={theme().textMuted}>Claude</text>
       <For each={accounts()}>
         {(account, i) => (
           <AccountRow
@@ -247,6 +273,14 @@ function AccountsPanel(props: {
           />
         )}
       </For>
+      <Show when={props.state().openai}>
+        {(usage) => (
+          <box flexDirection="column" gap={1}>
+            <text fg={theme().textMuted}>ChatGPT(仅展示,不参与切号)</text>
+            <OpenaiSection api={api} usage={usage()} />
+          </box>
+        )}
+      </Show>
       <Show when={props.state().error}>
         <text fg={theme().error}>{props.state().error}</text>
       </Show>

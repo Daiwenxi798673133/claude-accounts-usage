@@ -12,6 +12,7 @@ mock.module("./constants.ts", () => ({
   USAGE_ENDPOINT: "https://api.anthropic.com/api/oauth/usage",
   PROFILE_ENDPOINT: "https://api.anthropic.com/api/oauth/profile",
   OAUTH_BETA: "oauth-2025-04-20",
+  OPENAI_USAGE_ENDPOINT: "https://chatgpt.com/backend-api/wham/usage",
   TOKEN_EXPIRY_BUFFER_MS: 60_000,
   INACTIVE_REFRESH_THRESHOLD_MS: 30 * 60_000,
   ACTIVE_WAIT_TIMEOUT_MS: 8_000,
