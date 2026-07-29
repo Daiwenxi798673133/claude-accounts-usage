@@ -45,6 +45,27 @@ function clockTime(ts: number): string {
   return new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
 }
 
+// What the CURRENT conversation is actually routed to, which the account rows cannot show:
+// their "In Use" marker only tracks which Claude token sits in the anthropic auth slot, so
+// on a ChatGPT turn the panel would otherwise still read as if Claude were in play.
+function currentConversation(api: TuiPluginApi): string | undefined {
+  const route = api.route?.current
+  if (!route || route.name !== "session") return undefined
+  const sessionID = (route.params as { sessionID?: string } | undefined)?.sessionID
+  if (!sessionID) return undefined
+  try {
+    const messages = api.state.session.messages(sessionID)
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const message = messages[i]
+      if (message.role === "assistant") return `${message.providerID} / ${message.modelID}`
+    }
+  } catch {
+    // Rendered inline, so a state lookup that throws would take the whole panel down;
+    // this line is a nicety and an omitted one beats a dialog that will not open.
+  }
+  return undefined
+}
+
 function WindowRow(props: { api: TuiPluginApi; name: string; win?: UsageWindow | null }) {
   const theme = () => props.api.theme.current
   return (
@@ -167,6 +188,13 @@ function AccountsPanel(props: {
   const start = props.accounts.findIndex((account) => account.id === props.activeId)
   const [index, setIndex] = createSignal(start < 0 ? 0 : start)
   const [pendingDelete, setPendingDelete] = createSignal(false)
+  const [tab, setTab] = createSignal(0)
+
+  const tabs = createMemo(() => (props.state().openai ? ["Claude", "ChatGPT"] : ["Claude"]))
+  // The ChatGPT tab appears only once its usage resolves, so clamp rather than read a tab
+  // index that can outlive the tab it pointed at.
+  const activeTab = createMemo(() => Math.min(tab(), tabs().length - 1))
+  const onClaudeTab = () => activeTab() === 0
 
   const usageById = createMemo(() => {
     const map = new Map<string, AccountUsage>()
@@ -211,6 +239,23 @@ function AccountsPanel(props: {
   }
 
   useKeyboard((evt) => {
+    if (evt.name === "tab" || evt.name === "right" || evt.name === "l") {
+      evt.preventDefault()
+      evt.stopPropagation()
+      setPendingDelete(false)
+      setTab((t) => (t + 1) % tabs().length)
+      return
+    }
+    if (evt.name === "left" || evt.name === "h") {
+      evt.preventDefault()
+      evt.stopPropagation()
+      setPendingDelete(false)
+      setTab((t) => (t + tabs().length - 1) % tabs().length)
+      return
+    }
+    // Account actions belong to the Claude tab only; the ChatGPT tab is read-only, so
+    // letting enter/d/m through there would act on an invisible Claude selection.
+    if (!onClaudeTab()) return
     if (evt.name === "d") {
       evt.preventDefault()
       evt.stopPropagation()
@@ -253,40 +298,52 @@ function AccountsPanel(props: {
 
   return (
     <box paddingTop={1} paddingBottom={1} paddingLeft={2} paddingRight={2} gap={1} flexDirection="column">
-      <box flexDirection="row" justifyContent="space-between">
-        <text fg={theme().text}>
-          <b>账号用量</b>
-        </text>
-        <text fg={theme().textMuted}>↑↓ 选择 · enter 切换 · m 标记不自动切 · d 删除 · esc 关闭</text>
+      <box flexDirection="row" gap={2}>
+        <For each={tabs()}>
+          {(label, i) => {
+            const on = () => activeTab() === i()
+            return <text fg={on() ? theme().primary : theme().textMuted}>{on() ? <b>{label}</b> : label}</text>
+          }}
+        </For>
       </box>
-      <text fg={theme().textMuted}>Claude</text>
-      <For each={accounts()}>
-        {(account, i) => (
-          <AccountRow
-            api={api}
-            account={account}
-            activeId={props.activeId}
-            usage={usageById().get(account.id)}
-            selected={i() === index()}
-            loading={props.state().loading}
-            pendingDelete={pendingDelete() && i() === index()}
-          />
-        )}
-      </For>
-      <Show when={props.state().openai}>
-        {(usage) => (
-          <box flexDirection="column" gap={1}>
-            <text fg={theme().textMuted}>ChatGPT(仅展示,不参与切号)</text>
-            <OpenaiSection api={api} usage={usage()} />
+      <Show when={currentConversation(api)}>
+        {(current) => (
+          <box flexDirection="row" gap={1}>
+            <text fg={theme().textMuted}>当前对话</text>
+            <text fg={theme().text}>{current()}</text>
           </box>
         )}
+      </Show>
+      <Show when={onClaudeTab()}>
+        <For each={accounts()}>
+          {(account, i) => (
+            <AccountRow
+              api={api}
+              account={account}
+              activeId={props.activeId}
+              usage={usageById().get(account.id)}
+              selected={i() === index()}
+              loading={props.state().loading}
+              pendingDelete={pendingDelete() && i() === index()}
+            />
+          )}
+        </For>
+      </Show>
+      <Show when={!onClaudeTab()}>
+        <Show when={props.state().openai}>{(usage) => <OpenaiSection api={api} usage={usage()} />}</Show>
       </Show>
       <Show when={props.state().error}>
         <text fg={theme().error}>{props.state().error}</text>
       </Show>
-      <Show when={props.state().updatedAt}>
-        <text fg={theme().textMuted}>更新于 {clockTime(props.state().updatedAt!)}</text>
-      </Show>
+      <box flexDirection="row" justifyContent="space-between" gap={2}>
+        <text fg={theme().textMuted}>
+          {onClaudeTab() ? "↑↓ 选择 · enter 切换 · m 不自动切 · d 删除" : "仅展示,暂不支持切号"}
+          {tabs().length > 1 ? " · tab 切页" : ""} · esc 关闭
+        </text>
+        <Show when={props.state().updatedAt}>
+          <text fg={theme().textMuted}>更新于 {clockTime(props.state().updatedAt!)}</text>
+        </Show>
+      </box>
     </box>
   )
 }
