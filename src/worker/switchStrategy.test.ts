@@ -118,7 +118,16 @@ function setup(outcome: LeaseOutcome) {
       },
     })
 
-  return { controller, effects, toasts, fireLimit }
+  // A REVOKED leased token: a BARE 401 — no quota headers, no rate-limit body, no rate-limit
+  // wording — so isAnthropicUsageLimit reads it as "not a limit" and the rate-limit path is
+  // provably not the one under test here.
+  const fireStale = () =>
+    handlers.get("session.error")?.({
+      id: `evt-${Math.random()}`,
+      properties: { sessionID: "s1", error: { name: "APIError", data: { statusCode: 401 } } },
+    })
+
+  return { controller, effects, toasts, fireLimit, fireStale }
 }
 
 async function flush(pred: () => boolean): Promise<void> {
@@ -166,6 +175,78 @@ test("failed lease during rate limit surfaces toast and does not write", async (
   // No credential write: keeping the spent lease is recoverable, a half-written one is not.
   expect(effects.some((effect) => effect.kind === "lease")).toBe(false)
   // And the caller must NOT resume — the returned false is what stalls the session instead.
+  expect(effects.some((effect) => effect.kind === "resume")).toBe(false)
+  expect(toasts.some((toast) => toast.variant === "error" && /[\u4e00-\u9fff]/.test(toast.message))).toBe(true)
+  controller.dispose()
+})
+
+// ---- INV-CLOUD-5: a REVOKED (stale) leased access token ----
+// MEASURED against the real Anthropic API: an account's access token returned 200, the master
+// refreshed that account (POST the token endpoint with grant_type=refresh_token, which also rotated
+// the refresh token) and the new access token returned 200 — after which the PREVIOUS access token
+// returned 401. Anthropic REVOKES the prior access token on refresh. The master is the only
+// refresher in this architecture and workers hold leased copies of exactly that token, so every
+// outstanding lease for an account dies the instant the master refreshes it.
+// The account itself is HEALTHY — only the token is gone — which is what makes this a different
+// event from a quota limit and forces two differences from onLimit: NO rate-limit report (there is
+// no quota fact to report, and reporting one would have the master cool a perfectly good account)
+// and reason:"prelease", the one reason leaseServer never turns into an exclusion.
+// The very id the readActiveId stub returns, under the name leaseKeeper uses for it (heldAccountId).
+// Renamed because in THIS scenario the account is not spent at all — it is healthy.
+const HELD_ID = SPENT_ID
+
+test("stale lease 401 triggers immediate re-lease and resume", async () => {
+  // Given: the account is fine, so the master re-issues a still-valid token for that SAME account
+  const expiresAt = Date.now() + 3_600_000
+  const { controller, effects, toasts, fireStale } = setup({
+    ok: true,
+    lease: { accountId: HELD_ID, access: LEASE_ACCESS, expiresAt },
+  })
+
+  // When: the turn fails 401 because the token this worker holds was rotated out from under it
+  fireStale()
+  await flush(() => effects.some((effect) => effect.kind === "resume"))
+
+  // Then: lease → credential write → the caller's own continue resume. The ABSENT "report" is the
+  // headline: a 401 must never be reported as a rate limit.
+  expect(effects.map((effect) => effect.kind)).toEqual(["lease-request", "lease", "resume"])
+  expect(effects[0]).toEqual({ kind: "lease-request", reason: "prelease", currentAccountId: HELD_ID })
+  expect(effects[1]).toEqual({ kind: "lease", access: LEASE_ACCESS, expires: expiresAt })
+  expect(effects[2]).toEqual({ kind: "resume", text: "continue" })
+  expect(toasts.some((toast) => toast.variant === "error")).toBe(false)
+  controller.dispose()
+})
+
+test("stale lease re-lease failure surfaces toast and does not write", async () => {
+  // Given: the master is unreachable, so the revoked token has no replacement
+  const { controller, effects, toasts, fireStale } = setup({ ok: false, failure: { kind: "unreachable", detail: "ECONNREFUSED" } })
+
+  fireStale()
+  await flush(() => toasts.length > 0)
+
+  // Then: one lease attempt and NOTHING else — still no report on this path.
+  expect(effects.map((effect) => effect.kind)).toEqual(["lease-request"])
+  expect(effects.some((effect) => effect.kind === "lease")).toBe(false)
+  // No resume either: the token we hold is revoked, so a retry would fail 401 again and the user
+  // would pay for the same dead turn twice.
+  expect(effects.some((effect) => effect.kind === "resume")).toBe(false)
+  expect(toasts.some((toast) => toast.variant === "error" && /[\u4e00-\u9fff]/.test(toast.message))).toBe(true)
+  controller.dispose()
+})
+
+test("stale lease refuses an already-expired replacement and does not write", async () => {
+  // Given: the master answers, but the lease it hands back is already dead on arrival
+  const { controller, effects, toasts, fireStale } = setup({
+    ok: true,
+    lease: { accountId: HELD_ID, access: LEASE_ACCESS, expiresAt: Date.now() - 1_000 },
+  })
+
+  fireStale()
+  await flush(() => toasts.length > 0)
+
+  // Then: refused before the write. An expired `expires` in auth.json is the ONE state that turns
+  // the local auth provider into a second refresher of the master's one-time-use chain.
+  expect(effects.map((effect) => effect.kind)).toEqual(["lease-request"])
   expect(effects.some((effect) => effect.kind === "resume")).toBe(false)
   expect(toasts.some((toast) => toast.variant === "error" && /[\u4e00-\u9fff]/.test(toast.message))).toBe(true)
   controller.dispose()

@@ -578,6 +578,22 @@ export function installAutoSwitch(api: TuiPluginApi, strategy?: SwitchStrategy):
     })
   }
 
+  // INV-CLOUD-5: a 401 on a LEASED token is a POOL-COORDINATION event, never a quota event. MEASURED
+  // against the real API: once the master refreshes an account (grant_type=refresh_token), the access
+  // token issued BEFORE that refresh answers 401 — Anthropic revokes it on rotation — so a master
+  // refresh kills every outstanding lease for that account. The account is HEALTHY, hence this path
+  // deliberately shares NOTHING with handleLimit's tail: no markCooldown, no pickNext/doSwitch, and
+  // no report telling the master to exclude an account that would only cost the pool capacity.
+  // Re-lease the same account, then hand the turn to the caller's EXISTING resume logic.
+  async function handleStaleLease(sessionID: string, cloud: SwitchStrategy): Promise<void> {
+    await runExclusive(sessionID, async () => {
+      if (Date.now() - (lastAction.get(sessionID) ?? 0) < RECENT_SWITCH_GUARD_MS) return
+      if (!(await cloud.onStaleLease({ accountId: (await readActiveId()) ?? "" }))) return
+      lastAction.set(sessionID, Date.now())
+      await repromptFailedTurn(sessionID, false)
+    })
+  }
+
   async function onStatus(event: {
     id: string
     properties: { sessionID: string; status?: { type: string; message?: string; next?: number } }
@@ -614,6 +630,11 @@ export function installAutoSwitch(api: TuiPluginApi, strategy?: SwitchStrategy):
     if (sessionID) runningSessions.delete(sessionID)
     if (!ENABLED || !dedup(event.id) || !sessionID) return
     probeForeignLimit(sessionID, "error", error ?? {}, event.properties.error)
+    // Gated on `strategy` so local mode is byte-for-byte unchanged, and on mayBeProviderSession
+    // (NOT isConfirmedProviderSession) because leases live in the anthropic slot: a confirmed ChatGPT
+    // 401 must not consume one, while an unattributed turn may well be ours and the re-lease repairs
+    // auth.json regardless — leaseKeeper cannot, a revoked lease is not yet expired.
+    if (strategy && error?.statusCode === 401 && mayBeProviderSession(sessionID, "anthropic")) return await handleStaleLease(sessionID, strategy)
     // `error ?? {}` so the decision is still logged when the envelope carried no data at all —
     // that emptiness is itself the diagnostic the probe is looking for.
     const decided = decideLimit(sessionID, error ?? {}, "error")
