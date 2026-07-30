@@ -4,6 +4,8 @@ import { join, dirname } from "node:path"
 import { log } from "./logger.ts"
 import { withFileLock } from "./lockfile.ts"
 
+export type ProviderId = "anthropic" | "openai"
+
 export type StoredAccount = {
   id: string
   label: string
@@ -12,12 +14,54 @@ export type StoredAccount = {
   expires?: number
   excluded?: boolean
   needsReauth?: boolean
+  // Absent ⇒ anthropic (read it through providerOf, never directly). Every record written
+  // by a pre-multi-provider release lacks this field, and back-filling it on load would
+  // rewrite a store that an older installed version still reads — hence a read-time
+  // default instead of a migration.
+  provider?: ProviderId
+  // ChatGPT account id, needed alongside the token when switching an openai account;
+  // anthropic records identify themselves by `id` alone and leave this unset.
+  accountId?: string
+  lastActiveAt?: number
 }
 
 export type AccountsFile = {
   version: number
+  // `activeId` stays ANTHROPIC-ONLY and openai gets its own field on purpose: one shared
+  // field would let an openai switch overwrite the anthropic bookkeeping (and vice versa),
+  // silently detaching auth.json's `anthropic` entry from the record we believe is active.
+  // Callers must go through activeIdOf / setActiveIdOf rather than pick a field by hand.
   activeId?: string
+  openaiActiveId?: string
   accounts: StoredAccount[]
+}
+
+// A table rather than a ternary so adding a ProviderId is a COMPILE error until its own
+// active-id field is declared here — the alternative silently aliases it onto `activeId`.
+const ACTIVE_ID_FIELD: Record<ProviderId, "activeId" | "openaiActiveId"> = {
+  anthropic: "activeId",
+  openai: "openaiActiveId",
+}
+
+// Derived, not re-listed: a new ProviderId added to the table above is picked up here for free.
+const PROVIDER_IDS = Object.keys(ACTIVE_ID_FIELD) as ProviderId[]
+
+export function providerOf(account: StoredAccount): ProviderId {
+  return account.provider ?? "anthropic"
+}
+
+// The ONLY sanctioned way to obtain a per-provider candidate list. Filtering `accounts` by
+// hand invites `account.provider === "anthropic"`, which drops every legacy record.
+export function accountsOf(file: AccountsFile, provider: ProviderId): StoredAccount[] {
+  return file.accounts.filter((account) => providerOf(account) === provider)
+}
+
+export function activeIdOf(file: AccountsFile, provider: ProviderId): string | undefined {
+  return file[ACTIVE_ID_FIELD[provider]]
+}
+
+export function setActiveIdOf(file: AccountsFile, provider: ProviderId, id: string | undefined): void {
+  file[ACTIVE_ID_FIELD[provider]] = id
 }
 
 export type AnthropicOauth = {
@@ -63,7 +107,9 @@ function authJsonCandidates(): string[] {
   return list
 }
 
-async function readJson<T>(path: string): Promise<T | undefined> {
+// Read twin of atomicWriteJson: swallows missing / malformed files so every caller can treat
+// "no usable JSON" as undefined rather than branching on errno.
+export async function readJson<T>(path: string): Promise<T | undefined> {
   try {
     return JSON.parse(await readFile(path, "utf8")) as T
   } catch {
@@ -129,6 +175,10 @@ export async function loadAccounts(): Promise<AccountsFile> {
   return {
     version: data?.version ?? 1,
     activeId: data?.activeId,
+    // Must be carried through even though nothing in this wave writes it: loadAccounts is
+    // the sole input of every saveAccounts, so omitting a field here silently ERASES it
+    // from the file on the next unrelated write.
+    openaiActiveId: data?.openaiActiveId,
     accounts: Array.isArray(data?.accounts)
       ? (data!.accounts as StoredAccount[]).filter((account) => typeof account.id === "string" && account.id.length > 0)
       : [],
@@ -148,9 +198,44 @@ export async function readAuthAnthropic(): Promise<AnthropicOauth | undefined> {
   return undefined
 }
 
-// READ-ONLY by design: OpenCode's built-in codex plugin owns the `openai` entry and its
-// one-shot refresh token. This plugin must never write or refresh it — doing so would
-// repeat the ex-machina invalid_grant lockout, just for a different provider.
+// THREE-WAY read of the openai slot, for the two SAFETY-CRITICAL callers only (the keepalive
+// predicate and the capture protocol). readAuthOpenai below collapses "the file says there is no
+// ChatGPT oauth entry" and "we could not read the file at all" into the same undefined. That is
+// harmless for the panel — both mean "nothing to show" — and it is NOT harmless for INV-O1, where
+// the first is EVIDENCE and the second is IGNORANCE: "we cannot see the slot, therefore no chain is
+// codex's" inverts the entire premise. Anything deciding whether a refresh token may be POSTed must
+// branch on the difference and refuse on ignorance.
+export type OpenaiSlotRead =
+  | { state: "oauth"; slot: OpenaiOauth & { refresh: string } }
+  | { state: "absent" }
+  | { state: "unreadable" }
+
+export async function readOpenaiSlotState(): Promise<OpenaiSlotRead> {
+  const auth = await readJson<Record<string, unknown>>(await resolveAuthJsonPath())
+  // readJson swallows a missing file, a permissions error, unparseable JSON and fd exhaustion alike,
+  // so a non-object here means "we learned nothing", NEVER "there is nothing".
+  if (typeof auth !== "object" || auth === null || Array.isArray(auth)) return { state: "unreadable" }
+  const entry = auth["openai"]
+  const oauth = entry && typeof entry === "object" && (entry as OpenaiOauth).type === "oauth" ? (entry as OpenaiOauth) : undefined
+  // An oauth entry WITHOUT a refresh token is reported as absent, not as an occupied slot, and the
+  // distinction is load-bearing for the caller: codex cannot rotate a chain it does not hold, so
+  // there is positively nothing of codex's in the slot. It also guarantees every "oauth" result
+  // carries an exact chain identity, so the occupant comparison can never be left with nothing to
+  // compare (which would silently degrade into a non-match, i.e. permission).
+  if (oauth?.refresh) return { state: "oauth", slot: { ...oauth, refresh: oauth.refresh } }
+  // Parsed fine: no `openai` key, an api key, or a shape carrying no chain. All are positive
+  // evidence that no ChatGPT OAuth chain occupies the slot.
+  return { state: "absent" }
+}
+
+// Narrowed to oauth, so a `{type:"api"}` key entry reads as undefined here — anything that
+// must REFUSE such an entry has to read the raw value instead (src/openai-slot.ts).
+// OpenCode's built-in codex plugin remains the `openai` entry's sole REFRESHER; the only
+// sanctioned writer on our side is the slot protocol in src/openai-slot.ts, which never
+// POSTs that one-shot chain.
+// Kept EXACTLY as it was rather than reimplemented over readOpenaiSlotState: openai-usage.ts needs
+// only `access` and legitimately fetches usage for an entry that carries no refresh, which that
+// stricter reader deliberately reports as absent.
 export async function readAuthOpenai(): Promise<OpenaiOauth | undefined> {
   const auth = await readJson<Record<string, unknown>>(await resolveAuthJsonPath())
   const entry = auth?.["openai"]
@@ -190,8 +275,16 @@ export async function upsertAccount(id: string, label: string, token: AuthToken)
 
 export async function setActiveId(id: string): Promise<void> {
   const file = await loadAccounts()
-  if (!file.accounts.some((account) => account.id === id)) {
+  const account = file.accounts.find((item) => item.id === id)
+  if (!account) {
     log.warn("accounts:set-active-unknown", { id })
+    return
+  }
+  // This writes the ANTHROPIC pointer specifically, so a non-anthropic id would aim it at a
+  // record whose token never goes near auth.json's `anthropic` entry. Use setActiveIdOf for
+  // any other provider.
+  if (providerOf(account) !== "anthropic") {
+    log.warn("accounts:set-active-wrong-provider", { id, provider: providerOf(account) })
     return
   }
   const from = file.activeId
@@ -209,7 +302,11 @@ export async function removeAccount(id: string): Promise<StoredAccount | undefin
     const index = file.accounts.findIndex((account) => account.id === id)
     if (index < 0) return undefined
     const [removed] = file.accounts.splice(index, 1)
-    if (file.activeId === id) file.activeId = undefined
+    // Clear EVERY pointer naming this id rather than only the one matching providerOf(removed):
+    // a mis-tagged record would otherwise leave the other pointer dangling at a deleted account.
+    for (const provider of PROVIDER_IDS) {
+      if (activeIdOf(file, provider) === id) setActiveIdOf(file, provider, undefined)
+    }
     await saveAccounts(file)
     log.info("accounts:remove", { id, label: removed.label })
     return removed

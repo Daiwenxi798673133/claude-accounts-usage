@@ -5,21 +5,12 @@ import { join } from "node:path"
 
 // Mock constants BEFORE importing lockfile.ts (house pattern: usage.test.ts:120-121 does
 // top-level mock.module + dynamic import so the mock is registered before the graph loads).
-// LOCK_* get FAST test values; every other constant is passthrough-copied verbatim.
+// Spread the real module rather than re-listing it: a hand-written enumeration silently
+// omits every constant added later, and the omission surfaces as a link error in whichever
+// unrelated test file imports the new export next.
+const realConstants = await import("./constants.ts")
 mock.module("./constants.ts", () => ({
-  CLIENT_ID: "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
-  TOKEN_URL: "https://platform.claude.com/v1/oauth/token",
-  USAGE_ENDPOINT: "https://api.anthropic.com/api/oauth/usage",
-  PROFILE_ENDPOINT: "https://api.anthropic.com/api/oauth/profile",
-  OAUTH_BETA: "oauth-2025-04-20",
-  OPENAI_USAGE_ENDPOINT: "https://chatgpt.com/backend-api/wham/usage",
-  TOKEN_EXPIRY_BUFFER_MS: 60_000,
-  INACTIVE_REFRESH_THRESHOLD_MS: 30 * 60_000,
-  ACTIVE_WAIT_TIMEOUT_MS: 8_000,
-  ACTIVE_WAIT_POLL_MS: 200,
-  NETWORK_TIMEOUT_MS: 15_000,
-  KEEPALIVE_TICK_MS: 5 * 60_000,
-  WATCH_DEBOUNCE_MS: 500,
+  ...realConstants,
   // Fast overrides so the timing-sensitive tests run in ~sub-second wall time.
   LOCK_STALE_MS: 60_000,
   LOCK_ACQUIRE_TIMEOUT_MS: 300,

@@ -1,4 +1,6 @@
 import { expect, test, mock } from "bun:test"
+import { readFileSync } from "node:fs"
+import { join } from "node:path"
 import type { TuiPluginApi } from "@opencode-ai/plugin/tui"
 
 type AccountsState = { accounts: Array<Record<string, unknown>>; activeId?: string }
@@ -10,6 +12,11 @@ const defaultAccounts = (): AccountsState => ({
   activeId: "acc1",
 })
 let accountsOverride: AccountsState | undefined
+// accountsOf comes from the REAL module (snapshotted before the stub is registered, the
+// lockfile.test.ts pattern) rather than being re-implemented here: a second copy of the
+// "absent provider ⇒ anthropic" rule could drift from the real one, and these tests would
+// then lock the copy instead of the shipped behaviour.
+const { accountsOf } = await import("./accounts.ts")
 // This process-global stub is what every later test file links against (see usage.test.ts
 // header), so it must expose every accounts.ts export those files' import graphs touch —
 // readAuthOpenai is unused here, but omitting it breaks openai-usage.ts at link time.
@@ -17,6 +24,7 @@ mock.module("./accounts.ts", () => ({
   loadAccounts: async () => accountsOverride ?? defaultAccounts(),
   readActiveId: async () => (accountsOverride ?? defaultAccounts()).activeId,
   readAuthOpenai: async () => undefined,
+  accountsOf,
 }))
 const switchCalls: string[] = []
 const accountLabel = (id: string) => (id === "acc2" ? "B" : id === "acc3" ? "C" : "A")
@@ -39,12 +47,47 @@ mock.module("./dialogs.tsx", () => ({
 }))
 
 const { installAutoSwitch } = await import("./autoswitch.ts")
+// Real logger (never stubbed in this file). The decision log is the ONLY observable proving
+// detection still runs for a provider whose ACTION is dark, so D2 reads it directly.
+const { initLogger } = await import("./logger.ts")
+
+type LogEntry = { message?: string; extra?: Record<string, unknown> }
+
+// initLogger's client is a module global and log.debug additionally requires
+// CLAUDE_AUTOSWITCH_DEBUG, so both are installed per-test and restored in a finally.
+function captureLogs(): { entries: LogEntry[]; decisions: () => Array<Record<string, unknown> | undefined>; restore: () => void } {
+  const entries: LogEntry[] = []
+  const had = process.env.CLAUDE_AUTOSWITCH_DEBUG
+  process.env.CLAUDE_AUTOSWITCH_DEBUG = "1"
+  initLogger({
+    app: {
+      log: (payload: LogEntry) => {
+        entries.push(payload)
+        return Promise.resolve()
+      },
+    },
+  })
+  return {
+    entries,
+    decisions: () => entries.filter((entry) => entry.message?.includes("-decision")).map((entry) => entry.extra),
+    restore: () => {
+      initLogger(undefined)
+      if (had === undefined) delete process.env.CLAUDE_AUTOSWITCH_DEBUG
+      else process.env.CLAUDE_AUTOSWITCH_DEBUG = had
+    },
+  }
+}
 
 type Toast = { variant?: string; message: string }
 type Handler = (event: { id: string; properties: Record<string, unknown> }) => void
 
 // `messages` override models sessions whose provider is not a confirmed anthropic one.
-function setup(failedParts: unknown[], opts: { messages?: Array<Record<string, unknown>> } = {}) {
+// `cooldownKv` seeds the PERSISTED cooldown snapshot, i.e. cooldowns this process inherited
+// from an earlier run rather than observed itself.
+function setup(
+  failedParts: unknown[],
+  opts: { messages?: Array<Record<string, unknown>>; cooldownKv?: Record<string, number> } = {},
+) {
   const handlers = new Map<string, Handler>()
   const toasts: Toast[] = []
   const calls = { abort: 0, revert: [] as unknown[], promptAsync: [] as unknown[] }
@@ -91,7 +134,7 @@ function setup(failedParts: unknown[], opts: { messages?: Array<Record<string, u
       },
       part: (id: string) => parts[id] ?? [],
     },
-    kv: { get: () => ({}), set: (_key: string, value: Record<string, number>) => (kv.snapshot = value) },
+    kv: { get: () => opts.cooldownKv ?? {}, set: (_key: string, value: Record<string, number>) => (kv.snapshot = value) },
   } as unknown as TuiPluginApi
 
   const controller = installAutoSwitch(api)
@@ -271,7 +314,14 @@ function setupMultiStep(lastAssistantParts: unknown[]) {
   return setupMultiStepParts([{ type: "tool", tool: "read", state: { status: "completed" } }], lastAssistantParts)
 }
 
-type SessionSpec = { userParts?: unknown[]; assistantSteps: unknown[][] }
+// `providerID` is optional and defaults to "anthropic", so every pre-existing spec is unchanged;
+// P8 needs two sessions under DIFFERENT providers in one controller, which the single shared
+// `messages` array of setup() cannot express.
+// `omitProviderID` builds an assistant message with NO providerID field at all, which P10 needs and
+// no other spec can express: an absent providerID and a foreign one both read as "other" through
+// toProviderId, but only the absent case can arrive from OpenCode for a turn of OUR provider, so the
+// two must stay separately assertable.
+type SessionSpec = { userParts?: unknown[]; assistantSteps: unknown[][]; providerID?: string; omitProviderID?: boolean }
 const defaultUserParts = (): unknown[] => [{ type: "text", text: "hello", synthetic: false, ignored: false }]
 
 // Per-session message/part registry so one controller can host several sessionIDs at once (C7),
@@ -281,6 +331,8 @@ function setupSessions(specs: Record<string, SessionSpec>) {
   const toasts: Toast[] = []
   const calls = { abort: 0, revert: [] as unknown[], promptAsync: [] as unknown[] }
   const sessionMessages = new Map<string, Array<Record<string, unknown>>>()
+  const sessionProvider = new Map<string, string>()
+  const noProviderID = new Set<string>()
   const parts: Record<string, unknown[]> = {}
   const stepCount: Record<string, number> = {}
 
@@ -288,9 +340,18 @@ function setupSessions(specs: Record<string, SessionSpec>) {
     const n = (stepCount[sessionID] = (stepCount[sessionID] ?? 0) + 1)
     const id = `${sessionID}-a${n}`
     parts[id] = stepParts
-    sessionMessages
-      .get(sessionID)
-      ?.push({ id, role: "assistant", parentID: `${sessionID}-u`, providerID: "anthropic", modelID: "claude-x", agent: "build", error: undefined })
+    const message: Record<string, unknown> = {
+      id,
+      role: "assistant",
+      parentID: `${sessionID}-u`,
+      modelID: "claude-x",
+      agent: "build",
+      error: undefined,
+    }
+    // Omitted, not set to undefined: the code under test reads `assistant.providerID === "anthropic"`,
+    // and only a genuinely absent key reproduces what OpenCode delivers for an unattributed turn.
+    if (!noProviderID.has(sessionID)) message.providerID = sessionProvider.get(sessionID) ?? "anthropic"
+    sessionMessages.get(sessionID)?.push(message)
     return id
   }
 
@@ -298,6 +359,8 @@ function setupSessions(specs: Record<string, SessionSpec>) {
     const userId = `${sessionID}-u`
     parts[userId] = spec.userParts ?? defaultUserParts()
     sessionMessages.set(sessionID, [{ id: userId, role: "user", parentID: undefined }])
+    if (spec.providerID) sessionProvider.set(sessionID, spec.providerID)
+    if (spec.omitProviderID) noProviderID.add(sessionID)
     for (const stepParts of spec.assistantSteps) pushAssistant(sessionID, stepParts)
   }
 
@@ -1077,6 +1140,13 @@ const openaiTurn = () => [
   { id: "u1", role: "user", parentID: undefined },
   { id: "a1", role: "assistant", parentID: "u1", providerID: "openai", modelID: "gpt-x", agent: "build", error: undefined },
 ]
+// A provider we own NO ops for — must read as "other", which is NOT the same as "unknown".
+const foreignTurn = () => [
+  { id: "u1", role: "user", parentID: undefined },
+  { id: "a1", role: "assistant", parentID: "u1", providerID: "google", modelID: "gemini-x", agent: "build", error: undefined },
+]
+// The exact ChatGPT quota signature the strict openai detector demands (429 + this body type).
+const openaiLimitBody = JSON.stringify({ error: { type: "usage_limit_reached", message: "You've hit your usage limit." } })
 
 test("P1:provider 未知(尚无 assistant 消息)+ retry 限流文案 → 不切号", async () => {
   switchCalls.length = 0
@@ -1141,4 +1211,339 @@ test("P4:INV-1 守卫 — 已知会话转空闲后,provider 未知的新会话�
   fireStatus(handlers, "busy", "s2")
   expect(controller.isSessionRunning()).toBe(true)
   controller.dispose()
+})
+
+test("P6:currentTurnProvider 四值 —— Claude 回合判 anthropic、ChatGPT 回合判 openai、第三方 provider 判 other、尚无 assistant 判 unknown", async () => {
+  const cap = captureLogs()
+  try {
+    const cases: Array<[Array<Record<string, unknown>> | undefined, string]> = [
+      [undefined, "anthropic"],
+      [openaiTurn(), "openai"],
+      [foreignTurn(), "other"],
+      [userOnlyTurn(), "unknown"],
+    ]
+    for (const [messages, expected] of cases) {
+      switchCalls.length = 0
+      cap.entries.length = 0
+      const { handlers, controller } = setup([], messages ? { messages } : {})
+      fireError(handlers, {}, "s1", `evt-P6-${expected}`, { statusCode: 429 })
+      await flush(() => cap.decisions().length > 0)
+      expect(cap.decisions()[0]?.turn).toBe(expected)
+      controller.dispose()
+    }
+  } finally {
+    cap.restore()
+    switchCalls.length = 0
+  }
+})
+
+// The merge-guard for the two OPPOSITE unknown-defaults, in ONE test: an unknown-provider session
+// must read as running (INV-1 side) AND must refuse to switch (switch side). Unifying the two
+// functions in either direction turns exactly one of these two assertions red.
+test("P7:反向默认回归锁 —— 同一个 provider 未知的会话:记账侧算 running(true),切号侧拒绝切号(零 switch)", async () => {
+  switchCalls.length = 0
+  const { handlers, calls, controller } = setup([], { messages: userOnlyTurn() })
+  fireStatus(handlers, "busy", "s1")
+  expect(controller.isSessionRunning()).toBe(true)
+
+  fireRetry(handlers, "evt-P7-unknown-retry")
+  await flush(() => switchCalls.length > 0)
+  expect(switchCalls.length).toBe(0)
+  expect(calls.promptAsync.length).toBe(0)
+
+  // 转 idle 后必须能落回 false —— 这才证明未知会话真的被记进了 anthropic 记账集合,
+  // 而不是靠"一个会话都没观测到"的冷启动兜底才返回 true。
+  fireStatus(handlers, "idle", "s1")
+  expect(controller.isSessionRunning()).toBe(false)
+  controller.dispose()
+})
+
+test("P8:确认为 openai 的会话不算 anthropic running —— 记账侧的判据是 `=== provider || === unknown`,不是 `!== other`", async () => {
+  const { handlers, controller } = setupSessions({
+    s1: { assistantSteps: [[{ type: "tool", tool: "read", state: { status: "completed" } }]] },
+    s2: { assistantSteps: [[{ type: "text", text: "hi" }]], providerID: "openai" },
+  })
+  fireStatus(handlers, "busy", "s1")
+  fireStatus(handlers, "idle", "s1")
+  expect(controller.isSessionRunning()).toBe(false)
+
+  // 与 P4 同一位置:那里 s2 是"未知 provider"⇒ 算 running;这里 s2 已确认是 ChatGPT ⇒ 不算。
+  fireStatus(handlers, "busy", "s2")
+  expect(controller.isSessionRunning()).toBe(false)
+  controller.dispose()
+})
+
+// Cools acc1 with acc2 excluded, so acc1's cooldown is the ONLY thing standing between a later
+// anthropic limit and a switch back into acc1. That makes "was the cooldown cleared?" observable
+// through selection — the same lever I28-i uses, and the only one available here because
+// setupSessions has no kv snapshot.
+async function coolAcc1ThenIdle(idleSessions: string[], specs: Record<string, SessionSpec>) {
+  switchCalls.length = 0
+  dialogCalls.exhausted.length = 0
+  accountsOverride = { accounts: [{ id: "acc1", label: "A" }, { id: "acc2", label: "B", excluded: true }], activeId: "acc1" }
+  const { handlers, calls, controller } = setupSessions(specs)
+  controller.setUsageCache([])
+  fireRetry(handlers, "evt-cool", "sAnth")
+  await flush(() => dialogCalls.exhausted.length > 0)
+  if (switchCalls.length !== 0) throw new Error("fixture broken: acc1 should have been cooled, not switched away")
+
+  for (const sid of idleSessions) fireIdle(handlers, `evt-idle-${sid}`, sid)
+  await new Promise((resolve) => setTimeout(resolve, 20))
+
+  // acc2 becomes active, so the ONLY candidate a fresh limit could switch to is acc1 — reachable if
+  // and only if its cooldown was (wrongly) cleared by the idle turns above.
+  accountsOverride.activeId = "acc2"
+  dialogCalls.exhausted.length = 0
+  fireRetry(handlers, "evt-probe", "sProbe")
+  await flush(() => switchCalls.length > 0 || dialogCalls.exhausted.length > 0)
+  return { switched: [...switchCalls], stoodDown: dialogCalls.exhausted.length > 0, calls, controller }
+}
+
+const completedTool = () => [{ type: "tool", tool: "read", state: { status: "completed" } }]
+
+// Regression lock on a shipped bug: onIdle used to clear the cooldown on ANY successful turn, so a
+// ChatGPT reply lifted a still-rate-limited Claude account back into selection and burned a switch.
+test("P9:onIdle 只有 anthropic 成功回合才清冷却 —— ChatGPT 成功回合绝不清 Claude 号的冷却", async () => {
+  try {
+    const out = await coolAcc1ThenIdle(["sOpenai"], {
+      sAnth: { assistantSteps: [completedTool()] },
+      sProbe: { assistantSteps: [completedTool()] },
+      sOpenai: { assistantSteps: [[{ type: "text", text: "hi" }]], providerID: "openai" },
+    })
+    expect(out.switched).not.toContain("acc1")
+    expect(out.switched.length).toBe(0)
+    expect(out.stoodDown).toBe(true)
+    out.controller.dispose()
+  } finally {
+    accountsOverride = undefined
+  }
+})
+
+test("P10:onIdle 遇到无 providerID 的成功回合同样不清冷却(未知 provider 只能少清,不能早清)", async () => {
+  try {
+    const out = await coolAcc1ThenIdle(["sNoProv"], {
+      sAnth: { assistantSteps: [completedTool()] },
+      sProbe: { assistantSteps: [completedTool()] },
+      sNoProv: { assistantSteps: [[{ type: "text", text: "hi" }]], omitProviderID: true },
+    })
+    expect(out.switched).not.toContain("acc1")
+    expect(out.switched.length).toBe(0)
+    expect(out.stoodDown).toBe(true)
+    out.controller.dispose()
+  } finally {
+    accountsOverride = undefined
+  }
+})
+
+// The counterpart that proves P9/P10 lock the PROVIDER check and not a broken fixture: the very same
+// harness, an anthropic success, and the cooldown really does clear.
+test("P11:同一套 harness 下 anthropic 成功回合确实清掉了冷却(证明 P9/P10 卡的是 provider 判据)", async () => {
+  try {
+    const out = await coolAcc1ThenIdle(["sAnth"], {
+      sAnth: { assistantSteps: [completedTool()] },
+      sProbe: { assistantSteps: [completedTool()] },
+    })
+    expect(out.switched).toContain("acc1")
+    out.controller.dispose()
+  } finally {
+    accountsOverride = undefined
+  }
+})
+
+// The hook injects a synthetic limit STRAIGHT into handleLimit, bypassing decideLimit and therefore
+// the dark-launch gate too, so an unpinned hook would drag a ChatGPT session into the anthropic
+// switch/stall bookkeeping. The second half also proves the one-shot was not silently consumed.
+test("P12:force-limit 钩子在非 anthropic 会话上不触发,且不被消耗 —— 之后的 anthropic 会话仍能注入一次", async () => {
+  process.env.CLAUDE_AUTOSWITCH_FORCE_LIMIT_ONCE = "1"
+  switchCalls.length = 0
+  try {
+    const { handlers, calls, controller } = setupSessions({
+      sOpenai: { assistantSteps: [completedTool()], providerID: "openai" },
+      sAnth: { assistantSteps: [completedTool()] },
+    })
+    fireIdle(handlers, "evt-P12-openai-idle", "sOpenai")
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(switchCalls.length).toBe(0)
+    expect(calls.promptAsync.length).toBe(0)
+
+    fireIdle(handlers, "evt-P12-anth-idle", "sAnth")
+    await flush(() => calls.promptAsync.length > 0)
+    expect(switchCalls).toEqual(["acc2"])
+    expect(calls.promptAsync.length).toBe(1)
+    controller.dispose()
+  } finally {
+    delete process.env.CLAUDE_AUTOSWITCH_FORCE_LIMIT_ONCE
+    switchCalls.length = 0
+  }
+})
+
+// A ChatGPT record living in the SAME pool file — exactly what the openai capture wave writes.
+// The id keeps openai-slot.ts's namespace prefix so a cross-provider pick is unmistakable.
+const openaiRec = (accountId: string) => ({ id: `openai:${accountId}`, label: `OA-${accountId}`, provider: "openai", accountId })
+
+test("X1:混合池 + 用量缓存新鲜(按分数选号)→ 只在 anthropic 记录里挑,零用量的 ChatGPT 记录绝不被选中", async () => {
+  switchCalls.length = 0
+  accountsOverride = {
+    accounts: [{ id: "acc1", label: "A" }, openaiRec("acct-Z"), { id: "acc2", label: "B" }],
+    activeId: "acc1",
+  }
+  try {
+    const { handlers, controller } = setup([{ type: "tool", tool: "read", state: { status: "completed" } }])
+    // The ChatGPT row is the emptiest by score, so a provider-blind sort puts it first.
+    controller.setUsageCache([
+      usageEntry("openai:acct-Z", { five_hour: { utilization: 0, resets_at: isoIn(60_000) } }),
+      usageEntry("acc2", { five_hour: { utilization: 90, resets_at: isoIn(60_000) } }),
+    ])
+    fireRetry(handlers, "evt-X1-mixed-score")
+    await flush(() => switchCalls.length > 0)
+    expect(switchCalls[0]).toBe("acc2")
+    expect(switchCalls.some((id) => id.startsWith("openai:"))).toBe(false)
+    controller.dispose()
+  } finally {
+    accountsOverride = undefined
+  }
+})
+
+// End-to-end lock on the shipped bug: it takes BOTH provider-blind sites (candidate filter and
+// order) to fail here, because an anthropic-only order already skips the ChatGPT id even when the
+// candidate list still contains it. X2b below is the single-site lock for this same branch.
+test("X2:混合池 + 无用量缓存(轮询兜底)→ 轮到紧邻当前号的 ChatGPT 记录时跳过,切到下一个 anthropic 号", async () => {
+  switchCalls.length = 0
+  accountsOverride = {
+    accounts: [{ id: "acc1", label: "A" }, openaiRec("acct-Z"), { id: "acc2", label: "B" }],
+    activeId: "acc1",
+  }
+  try {
+    // No setUsageCache ⇒ cacheFresh false ⇒ the round-robin branch, and the ChatGPT record sits
+    // exactly one step after the active account.
+    const { handlers, controller } = setup([{ type: "tool", tool: "read", state: { status: "completed" } }])
+    fireRetry(handlers, "evt-X2-mixed-roundrobin")
+    await flush(() => switchCalls.length > 0)
+    expect(switchCalls[0]).toBe("acc2")
+    expect(switchCalls.some((id) => id.startsWith("openai:"))).toBe(false)
+    controller.dispose()
+  } finally {
+    accountsOverride = undefined
+  }
+})
+
+// The round-robin branch's OTHER exit: when the order yields no match, `picked` stays at
+// candidates[0]. With a blind candidate list that default IS the ChatGPT record — the one shape
+// where an anthropic-only order cannot save us. acc2 is excluded so a real anthropic candidate
+// exists for the count gate but none is selectable.
+test("X2b:轮询兜底且无可选 anthropic 号 → standDown,绝不退化成 candidates[0] 的 ChatGPT 记录", async () => {
+  switchCalls.length = 0
+  dialogCalls.exhausted.length = 0
+  accountsOverride = {
+    accounts: [{ id: "acc1", label: "A" }, openaiRec("acct-Z"), { id: "acc2", label: "B", excluded: true }],
+    activeId: "acc1",
+  }
+  try {
+    const { handlers, calls, controller } = setup([{ type: "tool", tool: "read", state: { status: "completed" } }])
+    fireRetry(handlers, "evt-X2b-fallback-default")
+    await flush(() => dialogCalls.exhausted.length > 0)
+    expect(switchCalls.length).toBe(0)
+    expect(calls.promptAsync.length).toBe(0)
+    expect(dialogCalls.exhausted.length).toBe(1)
+    controller.dispose()
+  } finally {
+    accountsOverride = undefined
+  }
+})
+
+// The round-robin ORDER and doSwitch's two counts cannot be pinned behaviourally once the
+// candidate filter is provider-aware: deleting non-candidates from a cyclic order preserves the
+// cyclic order of what remains, and both counts are mere upper bounds on a loop pickNext already
+// gates. They stay load-bearing (they decide WHEN the exhausted alert fires and how many retries a
+// mixed pool buys), so lock them structurally — house precedent: usage.test.ts's
+// "autoCapture (c) body calls only lock-free fns".
+test("X3:pickNext / standDown / doSwitch 的候选池、轮询顺序与账号计数都不再直接读 file.accounts", () => {
+  const src = readFileSync(join(import.meta.dir, "autoswitch.ts"), "utf8")
+  const start = src.indexOf("  function pickNext(")
+  const end = src.indexOf("  function toInputParts(", start)
+  expect(start).toBeGreaterThan(0)
+  expect(end).toBeGreaterThan(start)
+  const region = src
+    .slice(start, end)
+    .split("\n")
+    .filter((line) => !line.trim().startsWith("//"))
+    .join("\n")
+  expect(region).not.toContain("file.accounts")
+  expect((region.match(/accountsOf\(file, "anthropic"\)/g) ?? []).length).toBe(3)
+})
+
+test("X4:standDown 的恢复倒计时只看 anthropic 记录的冷却,ChatGPT 记录更早的 reset 不参与", async () => {
+  switchCalls.length = 0
+  dialogCalls.exhausted.length = 0
+  accountsOverride = {
+    accounts: [{ id: "acc1", label: "A" }, openaiRec("acct-Z"), { id: "acc2", label: "B" }],
+    activeId: "acc1",
+  }
+  try {
+    // Cooldowns inherited from an earlier run: the ChatGPT record recovers far sooner, so a
+    // provider-blind Math.min would promise the user ITS deadline.
+    const { handlers, controller } = setup([{ type: "tool", tool: "read", state: { status: "completed" } }], {
+      cooldownKv: { acc2: Date.now() + 3_600_000, "openai:acct-Z": Date.now() + 60_000 },
+    })
+    fireRetry(handlers, "evt-X4-standdown-count")
+    await flush(() => dialogCalls.exhausted.length > 0)
+    expect(switchCalls.length).toBe(0)
+    expect((dialogCalls.exhausted[0] as unknown[])[1] as number).toBeGreaterThan(30 * 60_000)
+    controller.dispose()
+  } finally {
+    accountsOverride = undefined
+  }
+})
+
+// ---- OPENAI_AUTOSWITCH_ENABLED = false:检测与决策日志照旧,动作被压制 ----
+
+test("D1:暗开关关闭 —— 完全命中的 ChatGPT 限流(429 + usage_limit_reached + x-codex reset)零切号、零续接、零耗尽弹窗", async () => {
+  switchCalls.length = 0
+  dialogCalls.exhausted.length = 0
+  const { handlers, calls, controller } = setup([{ type: "text", text: "写了一半" }], { messages: openaiTurn() })
+  fireError(handlers, { "x-codex-primary-reset-at": "1787903707" }, "s1", "evt-D1-openai-limit", {
+    statusCode: 429,
+    responseBody: openaiLimitBody,
+  })
+  await flush(() => switchCalls.length > 0)
+
+  expect(switchCalls.length).toBe(0)
+  expect(calls.promptAsync.length).toBe(0)
+  expect(calls.abort).toBe(0)
+  expect(dialogCalls.exhausted.length).toBe(0)
+  controller.dispose()
+})
+
+// 压制的是 ACTION,不是 DETECTION。这条日志正是"ChatGPT 限流载荷到底能不能送达 TUI 插件"的确认通道:
+// 谁把 enabled 判断提到检测之前当作优化,这条就红。
+test("D2:暗开关关闭但检测照旧运行 —— 决策日志仍记下 matched:true / turn:openai / enabled:false", async () => {
+  switchCalls.length = 0
+  const cap = captureLogs()
+  try {
+    const { handlers, controller } = setup([{ type: "text", text: "写了一半" }], { messages: openaiTurn() })
+    fireError(handlers, {}, "s1", "evt-D2-openai-detect", { statusCode: 429, responseBody: openaiLimitBody })
+    await flush(() => cap.decisions().length > 0)
+
+    expect(cap.decisions()[0]).toEqual({ matched: true, turn: "openai", enabled: false })
+    expect(switchCalls.length).toBe(0)
+    controller.dispose()
+  } finally {
+    cap.restore()
+  }
+})
+
+test("D3:暗开关关闭时 Claude 自动切号完全不受影响 —— anthropic 侧照旧切号并续接", async () => {
+  switchCalls.length = 0
+  const cap = captureLogs()
+  try {
+    const { handlers, calls, controller } = setup([{ type: "tool", tool: "read", state: { status: "completed" } }])
+    fireError(handlers, {}, "s1", "evt-D3-anthropic-limit", { statusCode: 429 })
+    await flush(() => calls.promptAsync.length > 0)
+
+    expect(switchCalls).toContain("acc2")
+    expect(cap.decisions()[0]).toEqual({ matched: true, turn: "anthropic", enabled: true })
+    controller.dispose()
+  } finally {
+    cap.restore()
+  }
 })

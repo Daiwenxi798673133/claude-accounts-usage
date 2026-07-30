@@ -1,8 +1,9 @@
 import { createSignal } from "solid-js"
 import type { TuiPlugin, TuiPluginModule } from "@opencode-ai/plugin/tui"
-import { loadAccounts, removeAccount, setAccountExcluded } from "./src/accounts.ts"
+import { accountsOf, activeIdOf, loadAccounts, providerOf, removeAccount, setAccountExcluded } from "./src/accounts.ts"
 import { autoCapture, collectAllUsage, retryFlaggedRefresh, switchToAccount } from "./src/usage.ts"
 import { fetchOpenaiUsage } from "./src/openai-usage.ts"
+import { backfillOpenaiLabel, captureOpenaiSlot, switchToOpenaiAccount } from "./src/openai-slot.ts"
 import { installAutoSwitch } from "./src/autoswitch.ts"
 import { installTokenKeeper } from "./src/keeper.ts"
 import { initLogger, log } from "./src/logger.ts"
@@ -18,7 +19,7 @@ function message(error: unknown): string {
 
 const tui: TuiPlugin = async (api) => {
   initLogger(api.client)
-  const [state, setState] = createSignal<UsageState>({ loading: false, results: [] })
+  const [state, setState] = createSignal<UsageState>({ loading: false, openaiLoading: false, results: [] })
   const [statsState, setStatsState] = createSignal<StatsState>({ loading: false })
 
   const autoSwitch = installAutoSwitch(api)
@@ -55,6 +56,7 @@ const tui: TuiPlugin = async (api) => {
   const refreshUsage = async () => {
     // Kicked off first and awaited last so the ChatGPT call overlaps the Claude collect
     // instead of delaying the panel; its failures stay inside its own result object.
+    setState((prev) => ({ ...prev, openaiLoading: true }))
     const openaiPending = fetchOpenaiUsage().catch((error) => {
       log.warn("tui:openai-usage-fail", { error: message(error) })
       return undefined
@@ -72,7 +74,13 @@ const tui: TuiPlugin = async (api) => {
       setState((prev) => ({ ...prev, loading: false, results: prev.results, updatedAt: undefined, error: message(error) }))
     }
     const openai = await openaiPending
-    setState((prev) => ({ ...prev, openai }))
+    setState((prev) => ({ ...prev, openai, openaiLoading: false }))
+    // AFTER the panel already has the data, and it issues no request of its own — it only joins
+    // the email this response carried onto the record that response authenticated as. Awaiting it
+    // cannot delay anything the user sees; the state above is already committed.
+    await backfillOpenaiLabel({ accountId: openai?.accountId, email: openai?.email }).catch((error) =>
+      log.warn("tui:openai-label-backfill-fail", { error: message(error) }),
+    )
   }
 
   void autoCapture().catch((e) => log.debug("tui:autocapture-fail", { error: message(e) }))
@@ -92,19 +100,33 @@ const tui: TuiPlugin = async (api) => {
       slash: { name: "usage" },
       onSelect: async () => {
         await autoCapture().catch((e) => log.debug("tui:autocapture-fail", { error: message(e) }))
+        // The openai twin of autoCapture, and it makes no network call. The keeper already does
+        // this on its tick, but a /usage opened inside that window would otherwise show the slot
+        // occupant as an un-attributed read-only block instead of a switchable row.
+        await captureOpenaiSlot().catch((e) => log.debug("tui:openai-capture-fail", { error: message(e) }))
         const file = await loadAccounts()
-        log.info("tui:usage-open", { accounts: file.accounts.length })
-        if (file.accounts.length === 0) {
-          api.ui.toast({ variant: "warning", message: "没有账号。请先用 ex-machina 登录 Claude" })
+        // INV-P1: these two lists must never be merged, and neither may be filtered by hand. The
+        // Claude page's enter calls switchToAccount (the anthropic-slot writer) and the ChatGPT
+        // page's calls switchToOpenaiAccount; a record reaching the wrong one would file its
+        // refresh token under the other provider's auth.json entry.
+        const claudeAccounts = accountsOf(file, "anthropic")
+        const openaiAccounts = accountsOf(file, "openai")
+        log.info("tui:usage-open", { accounts: claudeAccounts.length, openai: openaiAccounts.length })
+        if (claudeAccounts.length === 0 && openaiAccounts.length === 0) {
+          api.ui.toast({
+            variant: "warning",
+            message: "没有账号。请先用 ex-machina 登录 Claude,或用 opencode auth login 登录 ChatGPT",
+          })
           return
         }
-        setState((prev) => ({ ...prev, loading: true, error: undefined }))
-        openUsageDialog(
-          api,
-          file.accounts,
-          file.activeId,
+        setState((prev) => ({ ...prev, loading: true, openaiLoading: true, error: undefined }))
+        openUsageDialog(api, {
+          accounts: claudeAccounts,
+          activeId: file.activeId,
+          openaiAccounts,
+          openaiActiveId: activeIdOf(file, "openai"),
           state,
-          async (id) => {
+          onSwitch: async (id) => {
             try {
               const current = await loadAccounts()
               const target = current.accounts.find((account) => account.id === id)
@@ -118,7 +140,7 @@ const tui: TuiPlugin = async (api) => {
                   return
                 }
               }
-              const account = await switchToAccount(id)
+              const account = await switchToAccount(id, "anthropic")
               log.info("tui:switch-ok", { id })
               api.ui.toast({ variant: "success", message: `已切换到 ${account.label},下次对话生效` })
             } catch (error) {
@@ -126,7 +148,26 @@ const tui: TuiPlugin = async (api) => {
               api.ui.toast({ variant: "error", message: `切换失败: ${message(error)}` })
             }
           },
-          async (id) => {
+          onOpenaiSwitch: async (id) => {
+            try {
+              const account = await switchToOpenaiAccount(id)
+              log.info("tui:openai-switch-ok", { id })
+              api.ui.toast({ variant: "success", message: `已切换到 ${account.label},下次对话生效` })
+              // The cached usage describes the account that just LEFT the slot, so it must not
+              // survive into a panel where a different row is now marked In Use.
+              setState((prev) => ({ ...prev, openai: undefined }))
+              void refreshUsage()
+            } catch (error) {
+              log.warn("tui:openai-switch-fail", { id, error: message(error) })
+              // Prefixed like the Claude path, but the specific refusal is kept verbatim rather
+              // than collapsed into a bare "切换失败" — switchToOpenaiAccount's messages already
+              // tell the user what to do ("该账号缺少 accountId,请重新登录 ChatGPT" and friends).
+              api.ui.toast({ variant: "error", message: `切换失败: ${message(error)}` })
+            }
+          },
+          // removeAccount / setAccountExcluded are already provider-agnostic (they key on id and
+          // clear every provider's active pointer), so both pages share these two.
+          onDelete: async (id) => {
             try {
               const removed = await removeAccount(id)
               log.info("tui:remove-ok", { id })
@@ -137,15 +178,20 @@ const tui: TuiPlugin = async (api) => {
               api.ui.toast({ variant: "error", message: `删除失败: ${message(error)}` })
             }
           },
-          async (id, next) => {
+          onToggleExclude: async (id, next) => {
             try {
-              await setAccountExcluded(id, next)
-              api.ui.toast({ variant: "success", message: next ? "已标记,不参与自动切号" : "已取消标记" })
+              const account = await setAccountExcluded(id, next)
+              // The Claude wording would let a ChatGPT user infer an auto-switch that is still
+              // dark for their provider. The flag is persisted either way and becomes live when
+              // OPENAI_AUTOSWITCH_ENABLED flips; the toast just must not overstate today.
+              const marked =
+                account && providerOf(account) === "openai" ? "已标记(ChatGPT 自动切号尚未启用)" : "已标记,不参与自动切号"
+              api.ui.toast({ variant: "success", message: next ? marked : "已取消标记" })
             } catch (error) {
               api.ui.toast({ variant: "error", message: `标记失败: ${message(error)}` })
             }
           },
-        )
+        })
         void refreshUsage()
       },
     },

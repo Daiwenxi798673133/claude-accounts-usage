@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { redactBody, redactHeaders } from "./logger.ts"
+import { diagnosticHeaders, redactBody, redactHeaders } from "./logger.ts"
 
 test("R1:Anthropic sk-ant- key 被打码", () => {
   const out = redactBody(`{"key":"sk-ant-api03-AbC_dEf-123"}`)
@@ -54,4 +54,45 @@ test("R9:回归 — redactHeaders 只吐小写键名,绝不吐值", () => {
   const out = redactHeaders({ "X-Api-Key": "sk-secret", "Retry-After": "42" })
   expect(out).toEqual(["x-api-key", "retry-after"])
   expect(JSON.stringify(out)).not.toContain("sk-secret")
+})
+
+test("R10:diagnosticHeaders 保留额度遥测头的值", () => {
+  const out = diagnosticHeaders({
+    "X-Codex-Primary-Used-Percent": "100.0",
+    "x-codex-rate-limit-reached-type": "workspace_member_usage_limit_reached",
+    "Retry-After": "42",
+    "anthropic-ratelimit-unified-status": "rejected",
+  })
+  expect(out).toEqual({
+    "x-codex-primary-used-percent": "100.0",
+    "x-codex-rate-limit-reached-type": "workspace_member_usage_limit_reached",
+    "retry-after": "42",
+    "anthropic-ratelimit-unified-status": "rejected",
+  })
+})
+
+test("R11:diagnosticHeaders 丢弃白名单外的头,凭据不可能泄漏", () => {
+  const out = diagnosticHeaders({
+    Authorization: "Bearer sk-secret",
+    Cookie: "session=secret",
+    "x-api-key": "sk-secret",
+    "set-cookie": "a=b",
+  })
+  expect(out).toEqual({})
+  expect(JSON.stringify(out)).not.toContain("secret")
+})
+
+// `retry-after` is anchored end-to-end while the families are prefix-anchored: a header
+// merely CONTAINING a whitelisted name must not slip through on either rule.
+test("R12:diagnosticHeaders 的锚定不会被相似头名绕过", () => {
+  const out = diagnosticHeaders({
+    "x-retry-after": "9",
+    "retry-after-ms": "9",
+    "proxy-x-codex-token": "secret",
+  })
+  expect(out).toEqual({})
+})
+
+test("R13:diagnosticHeaders 无头部时返回空对象", () => {
+  expect(diagnosticHeaders(undefined)).toEqual({})
 })

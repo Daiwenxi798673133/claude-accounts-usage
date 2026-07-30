@@ -1,7 +1,7 @@
 {
   "name": "claude-accounts-usage",
-  "version": "0.2.5",
-  "description": "OpenCode TUI plugin to view multi-account Claude usage and switch the active account. Coexists with @ex-machina/opencode-anthropic-auth.",
+  "version": "0.3.0",
+  "description": "OpenCode TUI plugin to view multi-account Claude and ChatGPT subscription usage and switch the active account. Coexists with @ex-machina/opencode-anthropic-auth and OpenCode built-in codex auth.",
   "type": "module",
   "license": "MIT",
   "author": "vince.dai",
@@ -21,7 +21,10 @@
     "usage",
     "quota",
     "multi-account",
-    "tui"
+    "tui",
+    "openai",
+    "chatgpt",
+    "codex"
   ],
   "exports": {
     ".": {

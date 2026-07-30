@@ -1,5 +1,5 @@
-import type { AnthropicOauth, AuthToken, StoredAccount } from "./accounts.ts"
-import { applyToken, loadAccounts, readAuthAnthropic, saveAccounts, upsertAccount, withAuthLock, writeAuthAnthropic } from "./accounts.ts"
+import type { AnthropicOauth, AuthToken, ProviderId, StoredAccount } from "./accounts.ts"
+import { accountsOf, applyToken, loadAccounts, providerOf, readAuthAnthropic, saveAccounts, upsertAccount, withAuthLock, writeAuthAnthropic } from "./accounts.ts"
 import { ACTIVE_WAIT_POLL_MS, ACTIVE_WAIT_TIMEOUT_MS, CLIENT_ID, INACTIVE_REFRESH_THRESHOLD_MS, NETWORK_TIMEOUT_MS, OAUTH_BETA, TOKEN_EXPIRY_BUFFER_MS, TOKEN_URL, USAGE_ENDPOINT } from "./constants.ts"
 import { log, redactBody, redactHeaders } from "./logger.ts"
 import { fetchProfile } from "./profile.ts"
@@ -167,11 +167,20 @@ export function refreshToken(refresh: string): Promise<{ access: string; refresh
 // Escape hatch: one explicit refresh of a needsReauth account (user pressed enter on its
 // row). Success clears the flag via applyToken; a still-revoked token rethrows and keeps
 // the flag. Never called from inside another withAuthLock (sequential lock, no nesting).
-export async function retryFlaggedRefresh(id: string): Promise<void> {
+export async function retryFlaggedRefresh(id: string, expected: ProviderId = "anthropic"): Promise<void> {
   await withAuthLock(async () => {
     const file = await loadAccounts()
     const account = file.accounts.find((item) => item.id === id)
     if (!account) throw new Error("account not found")
+    // INV-P1, same choke point as switchToAccount: refreshToken POSTs to Anthropic's TOKEN_URL,
+    // so a cross-provider id would disclose that vendor's refresh token to platform.claude.com
+    // and have the resulting 400 brand a healthy account needsReauth. Defaults to anthropic —
+    // what every existing caller means — so an omitted argument fails closed.
+    const provider = providerOf(account)
+    if (provider !== expected) {
+      log.warn("usage:retry-refuse-provider", { id, expected, provider })
+      throw new Error("该账号与目标 provider 不一致,拒绝用 Claude 端点刷新")
+    }
     try {
       const fresh = await refreshToken(account.refresh)
       applyToken(account, fresh)
@@ -394,7 +403,13 @@ export async function collectAllUsage(opts: CollectOptions): Promise<{ activeId?
   const file = await loadAccounts()
   const auth = await readAuthAnthropic()
 
-  const activeRecord = file.activeId ? file.accounts.find((account) => account.id === file.activeId) : undefined
+  // INV-P1: every row below feeds its record's refresh token to acquireInactiveAccess, i.e. to a
+  // POST at Anthropic's TOKEN_URL. Filtering the pool HERE — before any record reaches a request
+  // builder — is what keeps a ChatGPT refresh token from being disclosed to platform.claude.com
+  // (and from being branded needsReauth by the 400 that comes back).
+  const pool = accountsOf(file, "anthropic")
+
+  const activeRecord = file.activeId ? pool.find((account) => account.id === file.activeId) : undefined
   const hasActive = Boolean(activeRecord) || Boolean(auth)
   const activeBase = {
     id: activeRecord?.id ?? file.activeId ?? "active",
@@ -406,7 +421,7 @@ export async function collectAllUsage(opts: CollectOptions): Promise<{ activeId?
   // refresh via a per-account locked read→refresh→persist (INV-3, writes accounts.json
   // only). The token POST + its persist live inside acquireInactiveAccess's lock; the
   // usage fetch runs OUTSIDE the lock so a slow network fetch never starves switches.
-  const inactiveAccounts = file.accounts.filter((account) => account !== activeRecord)
+  const inactiveAccounts = pool.filter((account) => account !== activeRecord)
   const inactiveResults = new Map<string, AccountUsage>()
   for (let index = 0; index < inactiveAccounts.length; index++) {
     const account = inactiveAccounts[index]
@@ -461,12 +476,12 @@ export async function collectAllUsage(opts: CollectOptions): Promise<{ activeId?
 
   const fastResults: AccountUsage[] = []
   if (activeRecord) {
-    for (const account of file.accounts) {
+    for (const account of pool) {
       fastResults.push(account === activeRecord ? activeFast! : inactiveResults.get(account.id)!)
     }
   } else {
     if (activeFast) fastResults.push(activeFast)
-    for (const account of file.accounts) fastResults.push(inactiveResults.get(account.id)!)
+    for (const account of pool) fastResults.push(inactiveResults.get(account.id)!)
   }
   onPartial?.(fastResults)
 
@@ -539,11 +554,23 @@ export async function collectAllUsage(opts: CollectOptions): Promise<{ activeId?
   return { activeId: file.activeId, results }
 }
 
-export async function switchToAccount(id: string): Promise<StoredAccount> {
+// `expected` is the provider whose session the CALLER is acting for. This function writes
+// auth.json's `anthropic` entry unconditionally, so it defaults to anthropic — the value every
+// pre-multi-provider caller already meant — while still forcing new call sites to say it out loud.
+export async function switchToAccount(id: string, expected: ProviderId = "anthropic"): Promise<StoredAccount> {
   return withAuthLock(async () => {
     const file = await loadAccounts()
     const index = file.accounts.findIndex((account) => account.id === id)
     if (index < 0) throw new Error("account not found")
+
+    // INV-P1 choke point, checked BEFORE the record's token is read: a cross-provider target would
+    // put that vendor's refresh token in the anthropic entry, breaking both accounts. Every caller
+    // filters its own list too; this makes the mismatch unrepresentable rather than remembered.
+    const provider = providerOf(file.accounts[index])
+    if (provider !== expected) {
+      log.warn("usage:switch-refuse-provider", { id, expected, provider })
+      throw new Error("该账号与目标 provider 不一致,拒绝写入 Claude 登录态")
+    }
 
     // Never write a known-dead refresh into auth.json — that would brick the active chain
     // once its still-valid access token expires. Refuse the switch and let the user re-login.

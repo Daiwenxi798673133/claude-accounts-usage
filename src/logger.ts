@@ -60,6 +60,20 @@ export function redactHeaders(headers?: Record<string, string>): string[] {
   return Object.keys(headers).map((k) => k.toLowerCase())
 }
 
+/** Anchored whitelist: non-matching headers are DROPPED, not masked, so no credential leaks. */
+const RATE_LIMIT_HEADER_RE = /^(?:x-codex-|x-ratelimit-|ratelimit-|anthropic-ratelimit-)|^retry-after$/
+
+/** Quota-telemetry headers WITH values — unlike redactHeaders, whose contract is keys only. */
+export function diagnosticHeaders(headers?: Record<string, string>): Record<string, string> {
+  if (!headers) return {}
+  const out: Record<string, string> = {}
+  for (const [key, value] of Object.entries(headers)) {
+    const lower = key.toLowerCase()
+    if (RATE_LIMIT_HEADER_RE.test(lower)) out[lower] = value
+  }
+  return out
+}
+
 /** Mask token-like substrings, then truncate. Masking happens BEFORE truncation. */
 export function redactBody(body?: string, max = 300): string {
   if (!body) return ""
