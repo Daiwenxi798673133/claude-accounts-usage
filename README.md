@@ -98,13 +98,15 @@ TUI 插件只在 `~/.config/opencode/tui.json` 配置,**不要**放进 `opencode
 ```json
 {
   "$schema": "https://opencode.ai/tui.json",
-  "plugin": ["claude-accounts-usage@0.2.5"]
+  "plugin": ["claude-accounts-usage@0.3.0"]
 }
 ```
 
 OpenCode 会自动解析并安装该包,无需手动 `npm install`。
 
-> `0.2.5` 是当前**最新稳定版**(在 0.2.4 基础上修复了通过 npm 安装时 `/usage` 首次打开卡"加载中"、且无法上下切换账号的故障——根因是插件以原始 `.tsx` 发布,落在 `node_modules` 下时被 `@opentui/solid` 的 JSX 编译跳过而丢失响应式,现改为发布预编译产物 `dist/tui.js`;此前含 `Fable` 按模型周额度显示、多开实例抢刷 refresh token 修复、某些账号状态下打开 `/usage` 会崩溃的修复、`/stats` 仪表盘、自动切号数据丢失修复,以及当前账号 token 刷新竞态修复)。
+> `0.3.0` 是当前**最新稳定版**,新增 **ChatGPT(OpenAI)多账号支持**:`/usage` 按 provider 分页,ChatGPT 账号可收录、可手动切号、可删除;账号库加上了 provider 判别字段(旧文件零迁移);跨 provider 的选号与刷新被结构性隔离,顺带修掉了一个既有缺陷——一次成功的 ChatGPT 对话会误解除某个 Claude 账号的冷却。ChatGPT 的**自动切号**与**非活跃账号保活**已实现但**默认关闭**,原因见「ChatGPT(OpenAI)多账号」一节。
+>
+> 升级到 0.3.0 无需任何手工操作:旧的 `claude-accounts.json` 原样可读,Claude 侧行为不变。
 >
 > **建议带上版本号**。OpenCode 按"含版本号的包名"建独立缓存目录:写死版本号后,以后升级只需把后缀改成新版本号;若不带版本号,会被首次安装的版本锁住,发布新版也不会自动更新。
 
