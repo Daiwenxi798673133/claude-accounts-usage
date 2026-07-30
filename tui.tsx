@@ -11,6 +11,8 @@ import { initLogger, log } from "./src/logger.ts"
 import { openUsageDialog, type UsageState } from "./src/dialogs.tsx"
 import { aggregate, loadRows, type RawRow, type TimeRange } from "./src/stats.ts"
 import { openStatsDialog, type StatsState } from "./src/stats-dialog.tsx"
+import { parseMode } from "./src/mode.ts"
+import { dispatchMode } from "./src/cloud/dispatch.ts"
 
 const ID = "claude-accounts-usage"
 
@@ -18,8 +20,15 @@ function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-const tui: TuiPlugin = async (api) => {
+const tui: TuiPlugin = async (api, options) => {
   initLogger(api.client)
+  // THE MODE FORK, and it must stay the first statement after the logger: everything below it is
+  // the LOCAL bootstrap, which refreshes anthropic chains and captures auth.json's tip — on a cloud
+  // worker that is a SECOND refresher of a one-time-use token, i.e. the permanent-strand failure.
+  // So a cloud mode returns here instead of reaching any of it, and an invalid config installs
+  // nothing at all rather than running half-configured. Absent options parse as `local`, so every
+  // existing install falls straight through to the exact sequence it has always run.
+  if (dispatchMode(api, parseMode(options)) === "handled") return
   const [state, setState] = createSignal<UsageState>({ loading: false, openaiLoading: false, results: [] })
   const [statsState, setStatsState] = createSignal<StatsState>({ loading: false })
 
