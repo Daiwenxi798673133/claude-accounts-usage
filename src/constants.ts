@@ -114,3 +114,51 @@ export const LOCK_STALE_MS = 45_000
 export const LOCK_ACQUIRE_TIMEOUT_MS = 30_000
 // Poll interval while another instance holds a still-live lock (jittered at the call site).
 export const LOCK_POLL_MS = 100
+
+// INV-CLOUD-1 — a worker's auth.json entry MUST carry a refresh string, and it must NOT be a
+// real one. Both halves are load-bearing.
+// VERIFIED BY EXPERIMENT (opencode 1.18.9): an `anthropic` auth.json entry whose `refresh`
+// field is MISSING is SILENTLY DISCARDED — `opencode auth list` then reports 0 credentials,
+// exit code 0, no error printed. The same entry WITH a fake refresh string reports 1
+// credential. So omitting the field is not an option: the lease would vanish without a trace.
+// The value therefore has to be a string, and this one is deliberately, recognizably NOT a
+// token, so that every capture path can refuse it on sight instead of archiving it as if it
+// were a real chain. That refusal is what keeps the MASTER the only holder of real refresh
+// tokens: a worker machine can never leak, replay, or revoke a chain it does not have.
+export const SENTINEL_REFRESH = "claude-accounts-usage/cloud-lease/not-a-refresh-token"
+
+// Renew a lease this long BEFORE its access token expires. ex-machina's refresh trigger is
+// `auth.expires < Date.now()` with ZERO buffer, so the only lever we have on a worker is to
+// keep `expires` in the future — once it slips into the past, ex-machina tries to refresh
+// against the sentinel and the request fails. This buffer must therefore ALWAYS exceed
+// LEASE_CHECK_INTERVAL_MS: we only get to notice an approaching expiry once per check, so a
+// buffer narrower than one interval could let a lease expire between two looks.
+export const LEASE_RENEW_BUFFER_MS = 5 * 60_000
+
+// How often a worker inspects its own lease. Cheap (no network unless renewal is due), and
+// well inside LEASE_RENEW_BUFFER_MS so several checks fall within every renewal window.
+export const LEASE_CHECK_INTERVAL_MS = 30_000
+
+// Lease request retry: exponential backoff starting here. First retry lands fast enough to
+// ride out a master restart without the worker noticing.
+export const LEASE_BACKOFF_BASE_MS = 5_000
+
+// Backoff ceiling. A master that has been down for a while is usually down deliberately, so
+// stop doubling at 5 minutes: that still recovers promptly once it returns, without leaving a
+// crowd of workers hammering a box that is being worked on.
+export const LEASE_BACKOFF_CAP_MS = 300_000
+
+// Floor on the remaining validity of an access token the master is willing to hand out. Below
+// this the master refreshes FIRST rather than leasing a soon-to-expire token — a worker that
+// receives one would immediately have to come back, and in the gap its requests fail.
+export const MASTER_MIN_REMAINING_MS = 10 * 60_000
+
+// Spacing between accounts while the master warms the pool, matching the existing keeper's
+// inter-account spacing: the token endpoint rate-limits by IP, so refreshing the whole roster
+// back-to-back earns a 429 that has nothing to do with any single account's subscription.
+export const MASTER_WARM_SPACING_MS = 500
+
+// Master-side usage polling. `/api/oauth/usage` has known PERSISTENT-429 behaviour (it stays
+// angry well past the request that upset it), so polling stays deliberately coarse — the data
+// is only used to rank accounts, and a 5-minute-old ranking is still a good ranking.
+export const MASTER_USAGE_POLL_INTERVAL_MS = 5 * 60_000
