@@ -67,6 +67,26 @@ test("verify rejects unknown and empty keys", () => {
   expect(registry.verify("Bearer not-a-real-key")).toBeUndefined()
 })
 
+// A gap in the issued ids is REACHABLE: revoking a worker (the stated reason pool keys are
+// per-worker at all) or hand-editing the kv leaves e.g. {worker-1, worker-3}. Deriving the next
+// id from the ENTRY COUNT then re-mints "worker-3" and silently overwrites a live worker's
+// digest — that worker's key stops working with no error anywhere. The next id must therefore
+// come from the highest issued number, never from how many entries happen to remain.
+test("register never reuses an id when the issued sequence has gaps", () => {
+  const { kv, store } = createKvStub()
+  const survivingDigest = sha256Hex("worker-3-key-issued-earlier")
+  store.set(POOL_KEYS_KV_KEY, { "worker-1": sha256Hex("worker-1-key"), "worker-3": survivingDigest })
+
+  const registry = createRegistry({ kv })
+  const minted = registry.register()
+
+  expect(minted.workerId).toBe("worker-4")
+  // The pre-existing worker-3 digest must survive untouched.
+  const persisted = store.get(POOL_KEYS_KV_KEY) as Record<string, string>
+  expect(persisted["worker-3"]).toBe(survivingDigest)
+  expect(Object.keys(persisted).sort()).toEqual(["worker-1", "worker-3", "worker-4"])
+})
+
 test("keys persist as sha256 across reload", () => {
   const { kv, store } = createKvStub()
   const registryBeforeReload = createRegistry({ kv })

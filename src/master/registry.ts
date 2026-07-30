@@ -37,6 +37,20 @@ function digestsMatch(a: string, b: string): boolean {
   return timingSafeEqual(bufA, bufB)
 }
 
+// INV-CLOUD-3: the next id comes from the HIGHEST number ever issued, never from the entry
+// count. Per-worker keys exist so a single worker can be revoked, and revoking one leaves a gap
+// (`{worker-1, worker-3}`); a count-derived id would then re-mint `worker-3` and overwrite a
+// live worker's digest, silently killing that worker's key with no error raised anywhere.
+// Ids that do not match the minted shape are ignored rather than trusted as counters.
+function nextWorkerNumber(digests: Record<string, string>): number {
+  let highest = 0
+  for (const workerId of Object.keys(digests)) {
+    const parsed = Number(/^worker-(\d+)$/.exec(workerId)?.[1])
+    if (Number.isInteger(parsed) && parsed > highest) highest = parsed
+  }
+  return highest + 1
+}
+
 export function createRegistry(deps: RegistryDeps): {
   register(): RegisteredWorker
   verify(authorizationHeader: string | null | undefined): string | undefined
@@ -48,7 +62,7 @@ export function createRegistry(deps: RegistryDeps): {
 
   function register(): RegisteredWorker {
     const digests = loadDigests()
-    const workerId = `worker-${Object.keys(digests).length + 1}`
+    const workerId = `worker-${nextWorkerNumber(digests)}`
     // 32 cryptographically random bytes, base64url-encoded (URL/header-safe, no padding to
     // strip). Returned in plaintext exactly HERE, exactly once — the registry persists only
     // the digest below, so this value is never recoverable again, not even by us: a dump of
