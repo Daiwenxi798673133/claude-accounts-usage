@@ -1,5 +1,6 @@
 import type { StoredAccount } from "./accounts.ts"
 import type { OpenaiUsage, OpenaiWindow } from "./openai-usage.ts"
+import { placeholderOpenaiLabel } from "./openai-slot.ts"
 
 // The /usage panel's decision logic, lifted OUT of dialogs.tsx. dialogs.tsx is JSX against a
 // TUI runtime with no test harness, so every rule worth asserting has to be reachable from
@@ -26,7 +27,41 @@ export type OpenaiRowState =
   | { kind: "loading" }
   | { kind: "unknown"; reason: "not-in-slot" | "no-live-data" }
 
-export type OpenaiRow = { account: StoredAccount; active: boolean; state: OpenaiRowState }
+export type OpenaiRow = {
+  account: StoredAccount
+  active: boolean
+  // What to PRINT as the row's name. Not always account.label: the dialog gets its account list as
+  // a snapshot taken at open time, so a label backfilled during this very session would otherwise
+  // keep showing the placeholder until the panel is reopened.
+  label: string
+  // Live plan type ("plus", "go"). Only ever present where there is a live response to take it
+  // from, i.e. the slot occupant — there is no cached plan for anybody else and none is invented.
+  plan?: string
+  state: OpenaiRowState
+}
+
+// The live response, but ONLY if it provably describes THIS account. Two independent gates, and
+// both must hold:
+//   - accountId equality, which is the ATTRIBUTION: the response was authenticated with that
+//     ChatGPT-Account-Id, so its email/plan belong to that account and to nobody else. This alone
+//     is what makes it impossible to print account A's email on account B's row.
+//   - the row being the slot occupant, which keeps the un-attributed read-only block (rendered
+//     when no row is active) from ever showing the same identity twice on one page.
+function liveIdentity(account: StoredAccount, active: boolean, usage?: OpenaiUsage): OpenaiUsage | undefined {
+  if (!active || !usage?.accountId || !account.accountId) return undefined
+  return usage.accountId === account.accountId ? usage : undefined
+}
+
+export function openaiRowLabel(account: StoredAccount, active: boolean, usage?: OpenaiUsage): string {
+  const accountId = account.accountId
+  if (!accountId) return account.label
+  const email = liveIdentity(account, active, usage)?.email
+  if (!email) return account.label
+  // Byte-identical to the placeholder or the stored label wins — the user may have renamed this
+  // account by hand, and the README promises that rename is never overwritten. Same comparison
+  // backfillOpenaiLabel makes before it persists, against the same shared constructor.
+  return account.label === placeholderOpenaiLabel(accountId) ? email : account.label
+}
 
 export type OpenaiRowInput = {
   accounts: StoredAccount[]
@@ -67,11 +102,16 @@ export function openaiRowState(input: {
 }
 
 export function openaiRows(input: OpenaiRowInput): OpenaiRow[] {
-  return input.accounts.map((account) => ({
-    account,
-    active: account.id === input.activeId,
-    state: openaiRowState({ account, activeId: input.activeId, usage: input.usage, loading: input.loading }),
-  }))
+  return input.accounts.map((account) => {
+    const active = account.id === input.activeId
+    return {
+      account,
+      active,
+      label: openaiRowLabel(account, active, input.usage),
+      plan: liveIdentity(account, active, input.usage)?.planType,
+      state: openaiRowState({ account, activeId: input.activeId, usage: input.usage, loading: input.loading }),
+    }
+  })
 }
 
 // The slot can hold a ChatGPT credential belonging to NO stored row: an oauth entry carrying no

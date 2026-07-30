@@ -172,9 +172,10 @@ function OpenaiAccountRow(props: { api: TuiPluginApi; row: OpenaiRow; selected: 
         <box flexDirection="row" gap={1}>
           <text fg={props.selected ? theme().primary : theme().textMuted}>{props.selected ? "▶" : " "}</text>
           <text fg={props.selected ? theme().primary : theme().text}>
-            {props.row.active ? "●" : "○"} {props.row.account.label}
+            {props.row.active ? "●" : "○"} {props.row.label}
             {props.row.active ? " In Use" : ""}
           </text>
+          <Show when={props.row.plan}>{(plan) => <text fg={theme().textMuted}>{plan()}</text>}</Show>
           <Show when={props.pendingDelete}>
             <text fg={theme().error}>确认删除? 再按 d · 其他键取消</text>
           </Show>

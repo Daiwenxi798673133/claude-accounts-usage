@@ -10,6 +10,11 @@ export type OpenaiUsage = {
   windows: OpenaiWindow[]
   error?: string
   needsReauth?: boolean
+  // WHICH ACCOUNT THIS RESULT DESCRIBES: the accountId sent as the ChatGPT-Account-Id header, so
+  // consumers can attribute `email` / `planType` to a specific record instead of guessing from
+  // whichever pointer happens to be current. Absent exactly when no header was sent — the entry
+  // carried no accountId, so the response cannot be attributed to anyone and must not be.
+  accountId?: string
 }
 
 type RawWindow = { used_percent?: unknown; limit_window_seconds?: unknown; reset_at?: unknown }
@@ -78,6 +83,9 @@ export async function fetchOpenaiUsage(
     Accept: "application/json",
   }
   if (auth.accountId) headers["ChatGPT-Account-Id"] = auth.accountId
+  // Read off the HEADER decision above, never off auth.accountId directly, so the reported id can
+  // only ever be one we actually authenticated as.
+  const accountId = headers["ChatGPT-Account-Id"]
 
   try {
     const res = await fetch(OPENAI_USAGE_ENDPOINT, { headers, signal: AbortSignal.timeout(NETWORK_TIMEOUT_MS) })
@@ -92,17 +100,17 @@ export async function fetchOpenaiUsage(
     // call site that does not yet exist.
     if (res.status === 401 || res.status === 403) {
       log.info("openai-usage:needs-reauth", { status: res.status })
-      return { windows: [], needsReauth: true }
+      return { windows: [], needsReauth: true, accountId }
     }
     if (!res.ok) {
       log.warn("openai-usage:fetch-failed", { status: res.status })
-      return { windows: [], error: `用量请求失败 (${res.status})` }
+      return { windows: [], error: `用量请求失败 (${res.status})`, accountId }
     }
-    const usage = normalizeOpenaiUsage(await res.json())
+    const usage = { ...normalizeOpenaiUsage(await res.json()), accountId }
     log.info("openai-usage:fetch-ok", { windows: usage.windows.length, planType: usage.planType })
     return usage
   } catch (error) {
     log.warn("openai-usage:fetch-error", { error: errorMessage(error) })
-    return { windows: [], error: errorMessage(error) }
+    return { windows: [], error: errorMessage(error), accountId }
   }
 }

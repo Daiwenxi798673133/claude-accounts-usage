@@ -45,6 +45,14 @@ import { log } from "./logger.ts"
 // refuse a record whose two identities have drifted apart (see its accountid-drift refusal).
 export const OPENAI_ID_PREFIX = "openai:"
 
+// The label absorbOpenaiSlot writes on INSERT, and the ONLY string backfillOpenaiLabel is
+// allowed to overwrite. BOTH sides must derive it from here and neither may re-spell the shape
+// by hand: if the writer and the recogniser ever drift apart the backfill stops matching, every
+// ChatGPT row keeps its placeholder forever, and nothing fails loudly to say so.
+export function placeholderOpenaiLabel(accountId: string): string {
+  return `ChatGPT ${accountId.slice(0, 8)}`
+}
+
 type OpenaiSlotToken = AuthToken & { accountId: string }
 
 // In-memory upsert of the slot occupant into the store. Locates the record by
@@ -63,7 +71,7 @@ function absorbOpenaiSlot(file: AccountsFile, slot: OpenaiOauth): StoredAccount 
     // Placeholder label: the email lives behind a /wham/usage call and this path makes NO
     // network call, so it is left improvable rather than fabricated. Written on INSERT only,
     // so a later capture never clobbers a label the user renamed by hand.
-    record = { id: `${OPENAI_ID_PREFIX}${accountId}`, label: `ChatGPT ${accountId.slice(0, 8)}`, refresh, provider: "openai", accountId }
+    record = { id: `${OPENAI_ID_PREFIX}${accountId}`, label: placeholderOpenaiLabel(accountId), refresh, provider: "openai", accountId }
     file.accounts.push(record)
   }
   applyToken(record, { refresh, access: slot.access, expires: slot.expires })
@@ -188,6 +196,40 @@ async function captureInLock(): Promise<StoredAccount | undefined> {
 
 export function captureOpenaiSlot(): Promise<StoredAccount | undefined> {
   return withAuthLock(captureInLock)
+}
+
+// Joins the live email onto the record it BELONGS to, closing the one gap absorbOpenaiSlot cannot:
+// that path runs from a background tick and makes no network call, so on insert it can only write
+// a placeholder. This consumes a /wham/usage result the panel ALREADY has — it issues no request of
+// its own, and in particular never one for a non-occupant (there is no live token for those while
+// OPENAI_KEEPALIVE_ENABLED is false).
+//
+// ATTRIBUTED BY accountId, NEVER BY openaiActiveId. The response was authenticated with a specific
+// ChatGPT-Account-Id header, so its email describes that account and no other; the pointer, by
+// contrast, can move between the fetch starting and this write landing (a codex handover, another
+// instance switching), and keying on it would stamp account A's email onto account B's record —
+// a persisted lie about identity, strictly worse than the placeholder it replaced (#47).
+//
+// Takes the lock itself, so it must never be called from inside another withAuthLock hold (that
+// queue is sequential and not reentrant) — same rule switchToOpenaiAccount follows by calling the
+// unwrapped captureInLock rather than captureOpenaiSlot.
+export async function backfillOpenaiLabel(input: { accountId?: string; email?: string }): Promise<boolean> {
+  const { accountId, email } = input
+  // Before the lock on purpose: nothing to write must not queue behind anybody's critical section.
+  if (!accountId || !email) return false
+  return withAuthLock(async () => {
+    const file = await loadAccounts()
+    const record = file.accounts.find((item) => providerOf(item) === "openai" && item.accountId === accountId)
+    // Byte-identical to the placeholder FOR THIS accountId or we leave it alone. That is the
+    // README's standing promise that auto-capture never overwrites a label the user renamed by
+    // hand, and it also stops a later email change from "correcting" a deliberate rename.
+    if (!record || record.label !== placeholderOpenaiLabel(accountId)) return false
+    record.label = email
+    await saveAccounts(file)
+    // The email is the label, so it is deliberately NOT logged here.
+    log.info("openai-slot:label-backfill", { id: record.id })
+    return true
+  })
 }
 
 export function switchToOpenaiAccount(id: string): Promise<StoredAccount> {

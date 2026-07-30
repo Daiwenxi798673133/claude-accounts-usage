@@ -52,6 +52,7 @@ const oa = (access, refresh, expires, accountId) => ({ type: "oauth", access, re
 const anthRec = (id) => ({ id, label: "Anth-" + id, refresh: id + "-r", access: id + "-a", expires: future() })
 const oaRec = (accountId, refresh, access, expires, extra) => ({ id: "openai:" + accountId, label: "OA-" + accountId, refresh, access, expires, provider: "openai", accountId, ...extra })
 const rec = (id, accs) => accs.find((item) => item.id === id)
+const byAcct = (accountId) => readAccounts().accounts.find((item) => item.accountId === accountId)
 
 // This wave's new code paths make ZERO network calls, so the stub both COUNTS and THROWS: an
 // accidental POST shows up in the results AND blows up loudly at its call site.
@@ -76,7 +77,7 @@ mock.module(join(SRC, "accounts.ts"), () => ({
   },
 }))
 
-const { captureOpenaiSlot, switchToOpenaiAccount } = await import(join(SRC, "openai-slot.ts"))
+const { captureOpenaiSlot, switchToOpenaiAccount, backfillOpenaiLabel, placeholderOpenaiLabel } = await import(join(SRC, "openai-slot.ts"))
 const { switchToAccount } = await import(join(SRC, "usage.ts"))
 
 const results = {}
@@ -227,6 +228,50 @@ results.noop_missing = await noopCase(() => dropAuth())
 results.noop_no_entry = await noopCase(() => writeAuthRaw({ anthropic: anth("anthA-a", "anthA-r", future()) }))
 results.noop_api = await noopCase(() => writeAuthRaw({ anthropic: anth("anthA-a", "anthA-r", future()), openai: { type: "api", key: "sk-user-pasted-key" } }))
 
+// ---- label backfill: the email lives behind /wham/usage, which capture deliberately never calls ----
+// Deliberately driven through a REAL capture-insert rather than a hand-written fixture: that is what
+// makes this a round trip between the writer (absorbOpenaiSlot) and the recogniser
+// (backfillOpenaiLabel). Re-spell the placeholder on either side and this stops matching.
+writeAuthRaw({ openai: oa("oa-E-a", "oa-E-r", future(), "acct-EEEEEEEEEEEE") })
+writeAccounts({ version: 1, accounts: [] })
+{
+  await captureOpenaiSlot()
+  const before = byAcct("acct-EEEEEEEEEEEE").label
+  const changed = await backfillOpenaiLabel({ accountId: "acct-EEEEEEEEEEEE", email: "guborong12345@gmail.com" })
+  results.backfill_ok = { fetches, changed, before, after: byAcct("acct-EEEEEEEEEEEE").label }
+}
+
+writeAccounts({ version: 1, openaiActiveId: "openai:acct-F", accounts: [{ ...oaRec("acct-F", "oa-F-r", "oa-F-a", future()), label: "我的工作号" }] })
+{
+  const changed = await backfillOpenaiLabel({ accountId: "acct-F", email: "boss@example.com" })
+  results.backfill_renamed = { changed, label: byAcct("acct-F").label }
+}
+
+// The pointer names acct-G while the response authenticated as acct-H. Attribution follows the
+// accountId, so the email must land on H and G must not be touched at all.
+writeAccounts({ version: 1, openaiActiveId: "openai:acct-G", accounts: [
+  { ...oaRec("acct-G", "oa-G-r", "oa-G-a", future()), label: placeholderOpenaiLabel("acct-G") },
+  { ...oaRec("acct-H", "oa-H-r", "oa-H-a", future()), label: placeholderOpenaiLabel("acct-H") },
+] })
+{
+  const changed = await backfillOpenaiLabel({ accountId: "acct-H", email: "h@example.com" })
+  results.backfill_target = {
+    changed,
+    gLabel: byAcct("acct-G").label,
+    gExpected: placeholderOpenaiLabel("acct-G"),
+    hLabel: byAcct("acct-H").label,
+    openaiActiveId: activeOpenai(),
+  }
+}
+{
+  const before = accountsText()
+  const noEmail = await backfillOpenaiLabel({ accountId: "acct-G", email: undefined })
+  const emptyEmail = await backfillOpenaiLabel({ accountId: "acct-G", email: "" })
+  const noAcct = await backfillOpenaiLabel({ accountId: undefined, email: "x@example.com" })
+  const unknownAcct = await backfillOpenaiLabel({ accountId: "acct-NOPE", email: "x@example.com" })
+  results.backfill_noop = { noEmail, emptyEmail, noAcct, unknownAcct, unchanged: accountsText() === before, fetches }
+}
+
 writeFileSync(OUT, JSON.stringify(results))
 test("openai slot scenarios executed", () => {})
 `
@@ -269,6 +314,17 @@ type AnthSwitch = { fetches: number; activeId?: string; openaiActiveId?: string;
 type Guards = Attempt & { missingThrew: boolean; missingMsg: string; authUnchanged: boolean; activeId?: string; openaiActiveId?: string }
 type RefuseTarget = Attempt & { noAcctThrew: boolean; noAcctMsg: string; authUnchanged: boolean }
 type NoopCase = { threw: boolean; returnedUndefined: boolean; storeUnchanged: boolean; quarantined: boolean; openaiActiveId: string }
+type BackfillOk = { fetches: number; changed: boolean; before: string; after: string }
+type BackfillRenamed = { changed: boolean; label: string }
+type BackfillTarget = { changed: boolean; gLabel: string; gExpected: string; hLabel: string; openaiActiveId: string }
+type BackfillNoop = {
+  noEmail: boolean
+  emptyEmail: boolean
+  noAcct: boolean
+  unknownAcct: boolean
+  unchanged: boolean
+  fetches: number
+}
 type Results = {
   sw_ok: SwOk
   sw_back: SwBack
@@ -283,6 +339,10 @@ type Results = {
   noop_missing: NoopCase
   noop_no_entry: NoopCase
   noop_api: NoopCase
+  backfill_ok: BackfillOk
+  backfill_renamed: BackfillRenamed
+  backfill_target: BackfillTarget
+  backfill_noop: BackfillNoop
 }
 
 const runnerDir = mkdtempSync(join(tmpdir(), "cau-slot-parent-"))
@@ -446,4 +506,41 @@ test("S13:归档在 auth.json 缺失 / 无 openai 条目 / API key 条目下都�
   expect(r.noop_no_entry.openaiActiveId).toBe("<cleared>")
   expect(r.noop_api.openaiActiveId).toBe("<cleared>")
   expect(r.noop_missing.openaiActiveId).toBe("openai:acct-A")
+})
+
+// The round trip that keeps the writer and the recogniser honest: capture INSERTS the placeholder
+// (no network, so it cannot know the email), and the backfill must recognise that exact string and
+// replace it. `fetches` stays 0 — the backfill consumes a result the panel already had.
+test("S14:占位符标签被实时邮箱回填 —— 写入方与识别方共用同一个构造函数,全程零网络请求", () => {
+  expect(r.backfill_ok.before).toBe("ChatGPT acct-EEE")
+  expect(r.backfill_ok.before).not.toContain("@")
+  expect(r.backfill_ok.changed).toBe(true)
+  expect(r.backfill_ok.after).toBe("guborong12345@gmail.com")
+  expect(r.backfill_ok.fetches).toBe(0)
+})
+
+// The README promises auto-capture never overwrites a hand-edited label.
+test("S15:用户手改过的 label → 拒绝回填,一个字都不动", () => {
+  expect(r.backfill_renamed.changed).toBe(false)
+  expect(r.backfill_renamed.label).toBe("我的工作号")
+})
+
+// Attribution is by accountId and nothing else. Keyed on openaiActiveId instead, this fixture would
+// stamp acct-H's email onto acct-G — a PERSISTED lie about which account is which, strictly worse
+// than the placeholder it replaced.
+test("S16:活跃指针指向另一个账号时,邮箱仍然落在请求所认证的那个账号上,绝不串行", () => {
+  expect(r.backfill_target.changed).toBe(true)
+  expect(r.backfill_target.hLabel).toBe("h@example.com")
+  expect(r.backfill_target.gLabel).toBe(r.backfill_target.gExpected)
+  expect(r.backfill_target.gLabel).not.toBe("h@example.com")
+  expect(r.backfill_target.openaiActiveId).toBe("openai:acct-G")
+})
+
+test("S17:没有邮箱 / 没有 accountId / 账号不存在 → 一律不写盘,零网络请求", () => {
+  expect(r.backfill_noop.noEmail).toBe(false)
+  expect(r.backfill_noop.emptyEmail).toBe(false)
+  expect(r.backfill_noop.noAcct).toBe(false)
+  expect(r.backfill_noop.unknownAcct).toBe(false)
+  expect(r.backfill_noop.unchanged).toBe(true)
+  expect(r.backfill_noop.fetches).toBe(0)
 })

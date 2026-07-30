@@ -10,6 +10,7 @@ import {
   selectedIndex,
   unattributedOpenaiUsage,
 } from "./panel-model.ts"
+import { placeholderOpenaiLabel } from "./openai-slot.ts"
 
 function gpt(id: string, extra: Partial<StoredAccount> = {}): StoredAccount {
   return { id: `openai:${id}`, label: `ChatGPT ${id}`, refresh: `r-${id}`, provider: "openai", accountId: id, ...extra }
@@ -161,4 +162,84 @@ test("U15:各页初始选中项落在各自的当前账号上,没有当前账号
   expect(selectedIndex(selection, "chatgpt", 3)).toBe(2)
   const noActive = initialPageSelection({ claude: [claude("c1")], chatgpt: [gpt("a"), gpt("b")] })
   expect(selectedIndex(noActive, "chatgpt", 2)).toBe(0)
+})
+
+const ACCT = "78bbaee7-552a-4dce-947e-b733bb24aac9"
+const OTHER = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"
+
+function stored(accountId: string, label: string): StoredAccount {
+  return { id: `openai:${accountId}`, label, refresh: `r-${accountId}`, provider: "openai", accountId }
+}
+
+const liveOf = (accountId: string, extra: Partial<OpenaiUsage> = {}): OpenaiUsage => ({
+  email: "guborong12345@gmail.com",
+  planType: "plus",
+  accountId,
+  windows: [{ label: "5h", utilization: 42 }],
+  ...extra,
+})
+
+// Pinned to the record actually on the user's machine: id=openai:78bbaee7-552a-4dce-947e-b733bb24aac9
+// carries label "ChatGPT 78bbaee7". Writer and recogniser share this one constructor, so re-spelling
+// the shape by hand on either side breaks here.
+test("U16:占位符构造函数与线上真实记录逐字一致", () => {
+  expect(placeholderOpenaiLabel(ACCT)).toBe("ChatGPT 78bbaee7")
+})
+
+test("U17:仍是占位符的占位者行 → 当场显示实时邮箱与套餐,不必等下次打开", () => {
+  const account = stored(ACCT, placeholderOpenaiLabel(ACCT))
+  const [row] = openaiRows({ accounts: [account], activeId: account.id, usage: liveOf(ACCT), loading: false })
+  expect(row.label).toBe("guborong12345@gmail.com")
+  expect(row.plan).toBe("plus")
+})
+
+// The README promises auto-capture never overwrites a hand-edited label; the DISPLAY side has to
+// keep that promise as strictly as the persisted side does.
+test("U18:用户改过名的账号 → 实时邮箱不顶掉它,套餐照常显示", () => {
+  const account = stored(ACCT, "我的工作号")
+  const [row] = openaiRows({ accounts: [account], activeId: account.id, usage: liveOf(ACCT), loading: false })
+  expect(row.label).toBe("我的工作号")
+  expect(row.plan).toBe("plus")
+})
+
+test("U19:非占位者行 → 用存储的 label,不蹭占位者的邮箱,也没有套餐", () => {
+  const occupant = stored(ACCT, placeholderOpenaiLabel(ACCT))
+  const other = stored(OTHER, placeholderOpenaiLabel(OTHER))
+  const rows = openaiRows({ accounts: [occupant, other], activeId: occupant.id, usage: liveOf(ACCT), loading: false })
+  expect(rows.map((row) => row.label)).toEqual(["guborong12345@gmail.com", placeholderOpenaiLabel(OTHER)])
+  expect(rows.map((row) => row.plan)).toEqual(["plus", undefined])
+})
+
+// The worst failure available here: the pointer names A while the request authenticated as B. The
+// email belongs to B, and "A is the active row" must never be enough to stamp it onto A — that is
+// the panel asserting a false identity, the exact class of bug this feature exists to remove.
+test("U20:活跃指针与请求认证的 accountId 不一致 → 邮箱不落到活跃行上", () => {
+  const account = stored(OTHER, placeholderOpenaiLabel(OTHER))
+  const [row] = openaiRows({ accounts: [account], activeId: account.id, usage: liveOf(ACCT), loading: false })
+  expect(row.label).toBe(placeholderOpenaiLabel(OTHER))
+  expect(row.label).not.toBe("guborong12345@gmail.com")
+  expect(row.plan).toBeUndefined()
+})
+
+test("U21:拿不到邮箱(needsReauth / 报错 / 字段缺失) → label 与套餐一律不动", () => {
+  const account = stored(ACCT, placeholderOpenaiLabel(ACCT))
+  const cases: OpenaiUsage[] = [
+    { windows: [], needsReauth: true, accountId: ACCT },
+    { windows: [], error: "用量请求失败 (503)", accountId: ACCT },
+    { windows: [], accountId: ACCT },
+    liveOf(ACCT, { email: undefined }),
+  ]
+  for (const usage of cases) {
+    const [row] = openaiRows({ accounts: [account], activeId: account.id, usage, loading: false })
+    expect(row.label).toBe(placeholderOpenaiLabel(ACCT))
+  }
+})
+
+// No accountId on the response means no ChatGPT-Account-Id header was sent, so attribution is
+// simply unknown — and no row may claim it on a guess.
+test("U22:响应不带 accountId → 无法归属,谁都不认领这份邮箱", () => {
+  const account = stored(ACCT, placeholderOpenaiLabel(ACCT))
+  const [row] = openaiRows({ accounts: [account], activeId: account.id, usage: liveOf(ACCT, { accountId: undefined }), loading: false })
+  expect(row.label).toBe(placeholderOpenaiLabel(ACCT))
+  expect(row.plan).toBeUndefined()
 })

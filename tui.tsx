@@ -3,7 +3,7 @@ import type { TuiPlugin, TuiPluginModule } from "@opencode-ai/plugin/tui"
 import { accountsOf, activeIdOf, loadAccounts, providerOf, removeAccount, setAccountExcluded } from "./src/accounts.ts"
 import { autoCapture, collectAllUsage, retryFlaggedRefresh, switchToAccount } from "./src/usage.ts"
 import { fetchOpenaiUsage } from "./src/openai-usage.ts"
-import { captureOpenaiSlot, switchToOpenaiAccount } from "./src/openai-slot.ts"
+import { backfillOpenaiLabel, captureOpenaiSlot, switchToOpenaiAccount } from "./src/openai-slot.ts"
 import { installAutoSwitch } from "./src/autoswitch.ts"
 import { installTokenKeeper } from "./src/keeper.ts"
 import { initLogger, log } from "./src/logger.ts"
@@ -75,6 +75,12 @@ const tui: TuiPlugin = async (api) => {
     }
     const openai = await openaiPending
     setState((prev) => ({ ...prev, openai, openaiLoading: false }))
+    // AFTER the panel already has the data, and it issues no request of its own — it only joins
+    // the email this response carried onto the record that response authenticated as. Awaiting it
+    // cannot delay anything the user sees; the state above is already committed.
+    await backfillOpenaiLabel({ accountId: openai?.accountId, email: openai?.email }).catch((error) =>
+      log.warn("tui:openai-label-backfill-fail", { error: message(error) }),
+    )
   }
 
   void autoCapture().catch((e) => log.debug("tui:autocapture-fail", { error: message(e) }))
