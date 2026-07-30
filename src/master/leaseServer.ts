@@ -10,6 +10,7 @@
 import type { StoredAccount } from "../accounts.ts"
 import type { ErrorBody, LeaseReason, LeaseRequest, LeaseResponse, RateLimitReport } from "../cloud/protocol.ts"
 import { CLOUD_ROUTES } from "../cloud/protocol.ts"
+import { LEASE_CHECK_INTERVAL_MS, MASTER_MIN_REMAINING_MS } from "../constants.ts"
 import { log, redactHeaders } from "../logger.ts"
 
 export type LeaseServerDeps = {
@@ -139,13 +140,34 @@ export function startLeaseServer(deps: LeaseServerDeps): { port: number; stop: (
       return json(503, { error: "no account available" })
     }
     const fresh = await deps.refresher.getFreshAccess(account.id)
+    // INV-CLOUD-4 — A LEASE MAY NEVER OUTLIVE THE MASTER'S OWN REFRESH POINT. Anthropic REVOKES the previously
+    // issued access token the instant a refresh succeeds — MEASURED against the live API, not inferred, and
+    // contrary to ordinary OAuth 2.0 semantics: an access token answered 200 on /api/oauth/usage, the account was
+    // then refreshed (the refresh tip rotated), the NEW access answered 200, and the SAME OLD access token
+    // answered 401. So the master's own rotation — due at `expires - MASTER_MIN_REMAINING_MS` — is what kills
+    // every lease already in flight, and serving the raw account expiry was the DEFECT: the master rotated at
+    // T-10min while the worker, which renews only at `expires - LEASE_RENEW_BUFFER_MS`, held a REVOKED token
+    // until T-5min. Subtracting the floor here (the refresher owns the account's real expiry; the horizon is
+    // this server's policy) moves the worker's renewal to T-15min, always a full LEASE_RENEW_BUFFER_MS ahead of
+    // the rotation that would revoke it.
+    const expiresAt = fresh.expiresAt - MASTER_MIN_REMAINING_MS
+    // DEAD ON ARRIVAL — refused, never served. Only reachable if the refresher handed back a token already
+    // inside that floor, so this is defence in depth; but the worker writes `expiresAt` into auth.json, where
+    // the local provider refreshes on `expires < Date.now()` with ZERO buffer and only INV-CLOUD-1's sentinel to
+    // refresh against — a spent horizon therefore dooms it twice: revoked token now, failed self-refresh next.
+    // The floor is one worker check interval, because a lease is inspected only that often. Deliberately the
+    // SAME 503 as an empty pool: the worker's back-off-and-retry is already the right recovery here.
+    if (expiresAt - Date.now() < LEASE_CHECK_INTERVAL_MS) {
+      log.warn("master:lease-horizon-spent", { workerId, accountId: account.id, expiresAt })
+      return json(503, { error: "no account available" })
+    }
     // IDENTITY COMES FROM THE KEY. `request.workerId` is a client-supplied string that anyone
     // holding any valid key could forge, so the authenticated `workerId` is what gets logged and
     // the body's copy is never consulted for anything.
     // PRIVACY: `fresh.access` is a live credential and must NEVER reach the log file; the account
     // id and the expiry carry the entire diagnostic value anyway.
-    log.info("master:lease-served", { workerId, accountId: account.id, expiresAt: fresh.expiresAt })
-    return json(200, { accountId: account.id, access: fresh.access, expiresAt: fresh.expiresAt })
+    log.info("master:lease-served", { workerId, accountId: account.id, expiresAt })
+    return json(200, { accountId: account.id, access: fresh.access, expiresAt })
   }
 
   async function handleRateLimit(req: Request, workerId: string): Promise<Response> {

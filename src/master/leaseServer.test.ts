@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test"
 import type { StoredAccount } from "../accounts.ts"
+import { LEASE_RENEW_BUFFER_MS, MASTER_MIN_REMAINING_MS } from "../constants.ts"
 import { CLOUD_ROUTES } from "../cloud/protocol.ts"
 import type { LeaseRequest, LeaseResponse, RateLimitReport } from "../cloud/protocol.ts"
 import { startLeaseServer } from "./leaseServer.ts"
@@ -17,7 +18,14 @@ import { startLeaseServer } from "./leaseServer.ts"
 
 const POOL_KEY = "pool-key-under-test"
 const WORKER_ID = "worker-1"
+// The horizon a worker RECEIVES — deliberately still named EXPIRES_AT, because that is what lands
+// in its auth.json and what the cases below assert. Since INV-CLOUD-4 the account's own expiry is a
+// DIFFERENT instant, so the fixture is expressed from the horizon BACKWARDS: what the refresher
+// reports sits MASTER_MIN_REMAINING_MS later than what the master is willing to advertise. That also
+// makes the default fixture distinguishing — a server that echoed the account expiry would answer
+// ACCOUNT_EXPIRES_AT here and fail the 200 case below.
 const EXPIRES_AT = 1_900_000_000_000
+const ACCOUNT_EXPIRES_AT = EXPIRES_AT + MASTER_MIN_REMAINING_MS
 
 const account = (id: string): StoredAccount => ({ id, label: `${id}@example.test`, refresh: `refresh-${id}` })
 
@@ -30,8 +38,14 @@ type Harness = {
   picks: Array<{ ids: string[]; exclude?: string }>
 }
 
-function startHarness(options?: { accounts?: StoredAccount[]; cooled?: string[]; preAborted?: boolean }): Harness {
+function startHarness(options?: {
+  accounts?: StoredAccount[]
+  cooled?: string[]
+  preAborted?: boolean
+  accountExpiresAt?: number
+}): Harness {
   const accounts = options?.accounts ?? [account("acct-a"), account("acct-b")]
+  const accountExpiresAt = options?.accountExpiresAt ?? ACCOUNT_EXPIRES_AT
   const cooled = new Set(options?.cooled ?? [])
   const reports: Harness["reports"] = []
   const refreshed: string[] = []
@@ -53,7 +67,7 @@ function startHarness(options?: { accounts?: StoredAccount[]; cooled?: string[];
     refresher: {
       async getFreshAccess(accountId) {
         refreshed.push(accountId)
-        return { access: `sk-ant-oat01-${accountId}`, expiresAt: EXPIRES_AT }
+        return { access: `sk-ant-oat01-${accountId}`, expiresAt: accountExpiresAt }
       },
     },
     registry: {
@@ -259,4 +273,57 @@ test("server aborts on lifecycle signal", async () => {
   // a server outlives the process that owns it.
   const preAborted = startHarness({ preAborted: true })
   await expect(fetch(`${preAborted.base}${CLOUD_ROUTES.health}`)).rejects.toThrow()
+})
+
+test("lease horizon never outlives the master refresh point", async () => {
+  // Given: an account whose access token is REALLY good for another 8 hours — nowhere near any
+  // threshold, so an earlier horizon in the answer can only be INV-CLOUD-4 and not a stale fixture.
+  const accountExpiresAt = Date.now() + 8 * 60 * 60_000
+  const harness = startHarness({ accountExpiresAt })
+  try {
+    // When
+    const res = await post(harness.base, CLOUD_ROUTES.lease, PRELEASE, `Bearer ${POOL_KEY}`)
+
+    // Then: the advertised instant is the master's own refresh point, NOT the account's expiry.
+    // Refreshing REVOKES the access token it replaces (measured: old access 200 → refresh → the
+    // same old access 401), so a lease that claimed validity past the moment the master becomes
+    // eligible to refresh would be advertising a token the master itself is about to kill.
+    expect(res.status).toBe(200)
+    const lease = (await res.json()) as LeaseResponse
+    expect(lease.expiresAt).toBe(accountExpiresAt - MASTER_MIN_REMAINING_MS)
+
+    // And the consequence that equality exists for: the worker renews at
+    // `horizon - LEASE_RENEW_BUFFER_MS`, which must land a full buffer BEFORE the master rotates.
+    // The old behaviour inverted this — rotation at T-10min, renewal at T-5min — leaving a
+    // five-minute window in which the worker held a revoked token and believed it was fine.
+    const masterRotatesAt = accountExpiresAt - MASTER_MIN_REMAINING_MS
+    const workerRenewsAt = lease.expiresAt - LEASE_RENEW_BUFFER_MS
+    expect(masterRotatesAt - workerRenewsAt).toBeGreaterThanOrEqual(LEASE_RENEW_BUFFER_MS)
+  } finally {
+    harness.stop()
+  }
+})
+
+test("lease is refused when the horizon would already be in the past", async () => {
+  // Given: an account expiring INSIDE the master's own refresh floor, so the INV-CLOUD-4 horizon
+  // (expiry − MASTER_MIN_REMAINING_MS) lies behind us and there is no usable lease to hand out.
+  const harness = startHarness({ accountExpiresAt: Date.now() + 60_000 })
+  try {
+    // When
+    const res = await post(harness.base, CLOUD_ROUTES.lease, PRELEASE, `Bearer ${POOL_KEY}`)
+
+    // Then: 503 rather than a dead-on-arrival credential. A worker writes the horizon into
+    // auth.json, where the local provider refreshes on `expires < Date.now()` with ZERO buffer
+    // against INV-CLOUD-1's sentinel — so serving a spent horizon breaks it twice over, while a
+    // 503 puts it on the back-off path it already implements.
+    expect(res.status).toBe(503)
+    expect(await res.json()).toEqual({ error: expect.any(String) })
+
+    // And the refusal is the HORIZON's, not the scheduler's: an account WAS picked and its token
+    // WAS minted. That is what separates this 503 from the spent-pool 503 above, where
+    // `refreshed` stays empty.
+    expect(harness.refreshed).toEqual(["acct-a"])
+  } finally {
+    harness.stop()
+  }
 })
