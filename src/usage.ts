@@ -183,7 +183,7 @@ export async function retryFlaggedRefresh(id: string, expected: ProviderId = "an
     }
     try {
       const fresh = await refreshToken(account.refresh)
-      applyToken(account, fresh)
+      applyToken(account, { kind: "full", token: fresh })
       await saveAccounts(file)
       log.info("usage:retry-flagged-ok", { id, label: account.label })
     } catch (error) {
@@ -191,7 +191,7 @@ export async function retryFlaggedRefresh(id: string, expected: ProviderId = "an
         const latest = await loadAccounts()
         const rec = latest.accounts.find((item) => item.id === id)
         if (rec && !rec.needsReauth && rec.refresh !== error.refresh) {
-          applyToken(account, { refresh: rec.refresh, access: rec.access, expires: rec.expires })
+          applyToken(account, { kind: "full", token: { refresh: rec.refresh, access: rec.access, expires: rec.expires } })
           await saveAccounts(file)
           log.info("usage:retry-adopt-rotation", { id, label: account.label })
           return
@@ -220,7 +220,7 @@ export async function keepActiveFresh(isSessionRunning: () => boolean): Promise<
     if (isRefresh429Cooldown(auth.refresh)) return
     try {
       const fresh = await refreshToken(auth.refresh)
-      await writeAuthAnthropic(fresh)
+      await writeAuthAnthropic({ kind: "full", token: fresh })
       log.info("usage:active-keepalive-refreshed")
     } catch (error) {
       if (error instanceof RefreshRevokedError) revokedActiveRefresh.add(error.refresh)
@@ -307,7 +307,7 @@ export async function acquireInactiveAccess(id: string): Promise<InactiveOutcome
     }
     try {
       const fresh = await refreshToken(account.refresh)
-      applyToken(account, fresh)
+      applyToken(account, { kind: "full", token: fresh })
       await saveAccounts(current)
       return { access: fresh.access, refreshed: true }
     } catch (error) {
@@ -375,7 +375,7 @@ async function selfRefresh(initial: AnthropicOauth | undefined, isSessionRunning
     if (isRefresh429Cooldown(auth.refresh)) return { state: "unavailable", authToken: toAuthToken(auth) }
     if (isSessionRunning()) return { state: "waiting-timeout", authToken: toAuthToken(auth) }
     const fresh = await refreshToken(auth.refresh)
-    await writeAuthAnthropic(fresh)
+    await writeAuthAnthropic({ kind: "full", token: fresh })
     return { access: fresh.access, state: "self-refreshed", authToken: fresh }
   } catch (error) {
     // H2: the plugin never surfaces its own refresh error — re-read auth.json and
@@ -542,10 +542,10 @@ export async function collectAllUsage(opts: CollectOptions): Promise<{ activeId?
           // Prefer auth.json AS IT IS NOW (ex-machina may have rotated during collect) over the
           // t0 activeAuth snapshot; fall back to the snapshot only if auth.json lost its refresh.
           const nowAuth = await readAuthAnthropic()
-          applyToken(
-            current.accounts[index],
-            nowAuth?.refresh ? { refresh: nowAuth.refresh, access: nowAuth.access, expires: nowAuth.expires } : activeAuth,
-          )
+          applyToken(current.accounts[index], {
+            kind: "full",
+            token: nowAuth?.refresh ? { refresh: nowAuth.refresh, access: nowAuth.access, expires: nowAuth.expires } : activeAuth,
+          })
         }
         await saveAccounts(current)
       })
@@ -596,7 +596,7 @@ export async function switchToAccount(id: string, expected: ProviderId = "anthro
       if (outAuth?.refresh) {
         const outIdx = file.accounts.findIndex((account) => account.id === file.activeId)
         if (outIdx >= 0) {
-          applyToken(file.accounts[outIdx], { refresh: outAuth.refresh, access: outAuth.access, expires: outAuth.expires })
+          applyToken(file.accounts[outIdx], { kind: "full", token: { refresh: outAuth.refresh, access: outAuth.access, expires: outAuth.expires } })
         }
       }
     }
@@ -608,14 +608,14 @@ export async function switchToAccount(id: string, expected: ProviderId = "anthro
       } else {
         try {
           const fresh = await refreshToken(account.refresh)
-          applyToken(file.accounts[index], fresh)
+          applyToken(file.accounts[index], { kind: "full", token: fresh })
           account = file.accounts[index]
         } catch (error) {
           if (error instanceof RefreshRevokedError) {
             const latest = await loadAccounts()
             const rec = latest.accounts.find((item) => item.id === id)
             if (rec && !rec.needsReauth && rec.refresh !== error.refresh) {
-              applyToken(file.accounts[index], { refresh: rec.refresh, access: rec.access, expires: rec.expires })
+              applyToken(file.accounts[index], { kind: "full", token: { refresh: rec.refresh, access: rec.access, expires: rec.expires } })
               account = file.accounts[index]
               log.info("usage:switch-adopt-rotation", { id, label: account.label })
             } else {
@@ -635,7 +635,7 @@ export async function switchToAccount(id: string, expected: ProviderId = "anthro
 
     file.activeId = id
     await saveAccounts(file)
-    await writeAuthAnthropic({ refresh: account.refresh, access: account.access, expires: account.expires })
+    await writeAuthAnthropic({ kind: "full", token: { refresh: account.refresh, access: account.access, expires: account.expires } })
     log.info("usage:switch-commit", { id, label: account.label })
     return account
   })

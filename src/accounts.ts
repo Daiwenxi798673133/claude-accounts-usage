@@ -1,6 +1,7 @@
 import { readFile, writeFile, mkdir, rename } from "node:fs/promises"
 import { homedir } from "node:os"
 import { join, dirname } from "node:path"
+import { SENTINEL_REFRESH } from "./constants.ts"
 import { log } from "./logger.ts"
 import { withFileLock } from "./lockfile.ts"
 // Type-only: profile.ts must never become a runtime dependency of the account store (it owns a
@@ -94,11 +95,54 @@ export type AuthToken = {
   expires?: number
 }
 
+// The two ways an anthropic token can be written. `full` is a REAL chain (access + expires + a
+// real refresh) and is today's behaviour verbatim. `lease` is a cloud worker's write: the master
+// holds the only real refresh token, so the worker receives an access token plus an expiry and
+// nothing else — and INV-CLOUD-1 fills the refresh slot with the sentinel rather than omitting
+// the field, because opencode 1.18.9 SILENTLY DISCARDS an `anthropic` entry that carries no
+// `refresh` at all (verified: the same entry WITH a fake refresh makes `opencode auth list`
+// report 1 credential, WITHOUT it 0 credentials, exit 0, no error printed).
+export type TokenWrite =
+  | { kind: "full"; token: AuthToken }
+  | { kind: "lease"; access: string; expires: number }
+
+// A table rather than an if/else chain, same reason as ACTIVE_ID_FIELD above: adding a
+// TokenWrite kind is a COMPILE error until its writer is declared here. An `if (kind ===
+// "lease") … else …` would instead serialize an unheard-of kind AS IF it were a full token,
+// i.e. would fabricate a refresh field from a shape nobody wrote a rule for.
+const TOKEN_WRITERS: { [K in TokenWrite["kind"]]: (write: Extract<TokenWrite, { kind: K }>) => AuthToken } = {
+  full: (write) => write.token,
+  // INV-CLOUD-1: a lease NEVER carries a real refresh token. The sentinel is deliberately not
+  // token-shaped, so every capture path can refuse it on sight (see upsertAccount below) — which
+  // is what keeps the MASTER the only holder of real chains: a worker machine cannot leak,
+  // replay or revoke a chain it never received.
+  lease: (write) => ({ refresh: SENTINEL_REFRESH, access: write.access, expires: write.expires }),
+}
+
+// Normalizes either write shape into the token fields to stamp. A BARE AuthToken is still
+// accepted deliberately: it is the pre-cloud-mode call shape, is still exercised as such
+// (src/usage.test.ts drives applyToken with it), and means exactly `{ kind: "full", token }` —
+// mis-dispatching it through TOKEN_WRITERS[undefined] would throw on a token-write path.
+// Normalizing here keeps ONE writer per store rather than a second path per shape.
+function resolveTokenWrite(write: TokenWrite | AuthToken): AuthToken {
+  if (!("kind" in write)) return write
+  // Pure hand-off to the table, NOT a second decision point: each variant reaches its own entry.
+  // Because the return type is declared, a newly-added kind that nobody routed here is also a
+  // compile error (TS2366, missing return) on top of the missing-key error in the table above.
+  switch (write.kind) {
+    case "full":
+      return TOKEN_WRITERS.full(write)
+    case "lease":
+      return TOKEN_WRITERS.lease(write)
+  }
+}
+
 // SINGLE token-write path for a StoredAccount. Every site that stamps a fresh token
 // onto a record MUST go through here so the dead-token flag is cleared atomically with
 // the write — a spread-merge would silently keep needsReauth and strand a re-logged-in
 // account as permanently skipped.
-export function applyToken(record: StoredAccount, token: AuthToken): StoredAccount {
+export function applyToken(record: StoredAccount, write: TokenWrite | AuthToken): StoredAccount {
+  const token = resolveTokenWrite(write)
   record.refresh = token.refresh
   record.access = token.access
   record.expires = token.expires
@@ -254,9 +298,14 @@ export async function readAuthOpenai(): Promise<OpenaiOauth | undefined> {
   return undefined
 }
 
-export async function writeAuthAnthropic(token: AuthToken): Promise<void> {
+// SOLE writer of auth.json's `anthropic` entry, for BOTH write kinds. A second writer is exactly
+// what INV-CLOUD-1 forbids: the sentinel refresh must be produced in one place, by the one
+// resolver applyToken also uses, or a lease could be serialized one way here and another way
+// into a StoredAccount.
+export async function writeAuthAnthropic(write: TokenWrite): Promise<void> {
   const path = await resolveAuthJsonPath()
   const auth = (await readJson<Record<string, unknown>>(path)) ?? {}
+  const token = resolveTokenWrite(write)
   auth["anthropic"] = {
     type: "oauth",
     access: token.access ?? "",
@@ -264,7 +313,7 @@ export async function writeAuthAnthropic(token: AuthToken): Promise<void> {
     expires: token.expires ?? 0,
   }
   await atomicWriteJson(path, auth)
-  log.info("accounts:write-auth", { hasAccess: Boolean(token.access), expires: token.expires ?? 0 })
+  log.info("accounts:write-auth", { kind: write.kind, hasAccess: Boolean(token.access), expires: token.expires ?? 0 })
 }
 
 export async function upsertAccount(
@@ -273,11 +322,24 @@ export async function upsertAccount(
   token: AuthToken,
   subscription?: Subscription,
 ): Promise<AccountsFile> {
+  // INV-CLOUD-1 guard at the account-library choke point, and a VALUE check rather than a mode
+  // check on purpose. A worker's leased auth.json entry carries SENTINEL_REFRESH; archiving it
+  // here would put a non-token in the library, where it would be POSTed to Anthropic as a refresh
+  // forever (branding a healthy account needs-reauth) and would make this machine look like it
+  // holds a credential it does not have. Checking the VALUE — never "am I a worker?" — is what
+  // keeps this inert in local mode: the sentinel never appears there, so the branch is never
+  // taken and the existing capture path is unchanged.
+  if (token.refresh === SENTINEL_REFRESH) {
+    log.info("accounts:sentinel-skip", { id, at: "upsert" })
+    // Nothing was written, so hand back the store AS IT STANDS: the caller's contract is a
+    // snapshot of the file, never "the file I just saved".
+    return loadAccounts()
+  }
   const file = await loadAccounts()
   const index = file.accounts.findIndex((account) => account.id === id)
   const inserted = index < 0
   if (index >= 0) {
-    applyToken(file.accounts[index], token)
+    applyToken(file.accounts[index], { kind: "full", token })
     // Overwritten every capture rather than written once: this is the only path that ever sees a
     // live profile for the active account, so it is also the only place an upgrade / downgrade /
     // seat change can be noticed. An omitted argument leaves the stored value untouched.

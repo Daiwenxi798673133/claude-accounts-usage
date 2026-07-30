@@ -218,7 +218,7 @@ export async function keepOpenaiAccountFresh(id: string): Promise<OpenaiKeepaliv
       // (absorbOpenaiSlot keys records by `openai:<accountId>`), which is precisely the state that
       // refusal detects. Any future wave that starts writing accountId from a refresh response
       // reopens this path — do not.
-      applyToken(account, fresh)
+      applyToken(account, { kind: "full", token: fresh })
       await saveAccounts(file)
       log.info("openai-keepalive:refreshed", { id, label: account.label, expires: fresh.expires })
       return { refreshed: true }

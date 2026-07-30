@@ -74,7 +74,7 @@ function absorbOpenaiSlot(file: AccountsFile, slot: OpenaiOauth): StoredAccount 
     record = { id: `${OPENAI_ID_PREFIX}${accountId}`, label: placeholderOpenaiLabel(accountId), refresh, provider: "openai", accountId }
     file.accounts.push(record)
   }
-  applyToken(record, { refresh, access: slot.access, expires: slot.expires })
+  applyToken(record, { kind: "full", token: { refresh, access: slot.access, expires: slot.expires } })
   // INV-O1's foundation: "this record occupied the slot at time T" is what wave 2b's
   // OPENAI_QUARANTINE_MS is measured from. Stamped on every capture, not only on change.
   record.lastActiveAt = Date.now()
