@@ -7,6 +7,7 @@ import { latestMaxedReset, PROVIDER_IDS, PROVIDERS, scoreWindows, toProviderId, 
 import { latestTurn } from "./turn.ts"
 import { decideRedo, type PartLike } from "./continuation.ts"
 import { collectAllUsage, switchToAccount, type AccountUsage, type UsageResponse } from "./usage.ts"
+import type { SwitchStrategy } from "./worker/switchStrategy.ts"
 
 const ENABLED = true
 
@@ -74,7 +75,7 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
-export function installAutoSwitch(api: TuiPluginApi): AutoSwitchController {
+export function installAutoSwitch(api: TuiPluginApi, strategy?: SwitchStrategy): AutoSwitchController {
   const cooldown = new Map<string, number>()
   // Cooled without a known reset deadline. The SOLE encoding of "unknown when" — never a sentinel
   // in `cooldown`, never passed to scheduleRecovery (a bogus timer clamps to ~1ms = false recovery).
@@ -556,7 +557,17 @@ export function installAutoSwitch(api: TuiPluginApi): AutoSwitchController {
       // failure predates the switch. Reuse the fresh account instead of cooling it again.
       const reuseFresh =
         !!activeId && lastSwitch.id === activeId && lastSwitch.sessionID !== sessionID && now - lastSwitch.at < RECENT_SWITCH_GUARD_MS
-      const usable = reuseFresh ? true : await doSwitch(sessionID, error, activeId)
+      // INV-CLOUD-2: a strategy present means cloud-worker mode, where the MASTER owns account
+      // SELECTION and COOLDOWN — it alone sees the whole roster and every worker's reports — so the
+      // local pick/cooldown machinery is deliberately NOT consulted. Detection and resume must stay
+      // here: the limit is only observable as this session's failed turn, and only this session can
+      // re-issue it. `??` short-circuits, so `strategy === undefined` evaluates the original
+      // expression untouched and doSwitch is never even entered in cloud mode. `activeId ?? ""` =
+      // the worker holds no local record for its lease yet, i.e. no account for the master to exclude.
+      const leased = strategy
+        ? await strategy.onLimit({ accountId: activeId ?? "", headers: diagnosticHeaders(error.responseHeaders), resetsAt: PROVIDERS.anthropic.parseResetMs(error) })
+        : undefined
+      const usable = leased ?? (reuseFresh ? true : await doSwitch(sessionID, error, activeId))
       if (!usable) {
         stalledSessions.add(sessionID)
         return
