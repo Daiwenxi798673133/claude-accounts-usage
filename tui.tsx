@@ -4,6 +4,7 @@ import { accountsOf, activeIdOf, loadAccounts, providerOf, removeAccount, setAcc
 import { autoCapture, collectAllUsage, retryFlaggedRefresh, switchToAccount } from "./src/usage.ts"
 import { fetchOpenaiUsage } from "./src/openai-usage.ts"
 import { backfillOpenaiLabel, captureOpenaiSlot, switchToOpenaiAccount } from "./src/openai-slot.ts"
+import { backfillClaudePlans } from "./src/plan-backfill.ts"
 import { installAutoSwitch } from "./src/autoswitch.ts"
 import { installTokenKeeper } from "./src/keeper.ts"
 import { initLogger, log } from "./src/logger.ts"
@@ -81,6 +82,9 @@ const tui: TuiPlugin = async (api) => {
     await backfillOpenaiLabel({ accountId: openai?.accountId, email: openai?.email }).catch((error) =>
       log.warn("tui:openai-label-backfill-fail", { error: message(error) }),
     )
+    // MUST stay last: unlike the label backfill above it issues requests, and a plan badge is
+    // worth nobody's latency. Consequence: a newly-seen account's badge appears on the NEXT open.
+    await backfillClaudePlans().catch((error) => log.debug("tui:plan-backfill-fail", { error: message(error) }))
   }
 
   void autoCapture().catch((e) => log.debug("tui:autocapture-fail", { error: message(e) }))

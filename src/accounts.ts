@@ -3,6 +3,9 @@ import { homedir } from "node:os"
 import { join, dirname } from "node:path"
 import { log } from "./logger.ts"
 import { withFileLock } from "./lockfile.ts"
+// Type-only: profile.ts must never become a runtime dependency of the account store (it owns a
+// network call, this file owns the on-disk records), and it does not import this file back.
+import type { Subscription } from "./profile.ts"
 
 export type ProviderId = "anthropic" | "openai"
 
@@ -23,6 +26,12 @@ export type StoredAccount = {
   // anthropic records identify themselves by `id` alone and leave this unset.
   accountId?: string
   lastActiveAt?: number
+  // Cached on purpose, unlike the usage numbers: a plan is an account ATTRIBUTE that changes
+  // on the order of months, and oauth/usage carries no plan at all so each read costs a second
+  // request. THREE STATES: absent = never looked up (backfill tries once); `{}` = looked up and
+  // the profile had no organization; populated = real values. Collapsing `{}` into absent would
+  // re-fetch every plan-less account on every /usage, forever.
+  subscription?: Subscription
 }
 
 export type AccountsFile = {
@@ -258,14 +267,23 @@ export async function writeAuthAnthropic(token: AuthToken): Promise<void> {
   log.info("accounts:write-auth", { hasAccess: Boolean(token.access), expires: token.expires ?? 0 })
 }
 
-export async function upsertAccount(id: string, label: string, token: AuthToken): Promise<AccountsFile> {
+export async function upsertAccount(
+  id: string,
+  label: string,
+  token: AuthToken,
+  subscription?: Subscription,
+): Promise<AccountsFile> {
   const file = await loadAccounts()
   const index = file.accounts.findIndex((account) => account.id === id)
   const inserted = index < 0
   if (index >= 0) {
     applyToken(file.accounts[index], token)
+    // Overwritten every capture rather than written once: this is the only path that ever sees a
+    // live profile for the active account, so it is also the only place an upgrade / downgrade /
+    // seat change can be noticed. An omitted argument leaves the stored value untouched.
+    if (subscription) file.accounts[index].subscription = subscription
   } else {
-    file.accounts.push({ id, label, refresh: token.refresh, access: token.access, expires: token.expires })
+    file.accounts.push({ id, label, refresh: token.refresh, access: token.access, expires: token.expires, subscription })
   }
   file.activeId = id
   await saveAccounts(file)
