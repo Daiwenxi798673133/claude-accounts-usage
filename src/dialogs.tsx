@@ -5,6 +5,7 @@ import type { TuiPluginApi } from "@opencode-ai/plugin/tui"
 import type { StoredAccount } from "./accounts.ts"
 import { NEEDS_REAUTH_ERROR, type AccountUsage, type UsageResponse, type UsageWindow } from "./usage.ts"
 import type { OpenaiUsage, OpenaiWindow } from "./openai-usage.ts"
+import { planLabel } from "./profile.ts"
 import { currentConversation } from "./current-conversation.ts"
 import {
   clampSelection,
@@ -110,6 +111,7 @@ function AccountRow(props: {
             {isActive() ? "●" : "○"} {props.account.label}
             {isActive() ? " In Use" : ""}
           </text>
+          <Show when={planLabel(props.account.subscription)}>{(plan) => <text fg={theme().textMuted}>{plan()}</text>}</Show>
           <Show when={props.pendingDelete}>
             <text fg={theme().error}>确认删除? 再按 d · 其他键取消</text>
           </Show>

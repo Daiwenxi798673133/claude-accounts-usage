@@ -263,7 +263,12 @@ export async function autoCapture(): Promise<void> {
     if (!isActiveFresh(auth)) return
 
     const profile = await fetchProfile(auth.access)
-    await upsertAccount(profile.uuid, profile.email, { refresh: auth.refresh, access: auth.access, expires: auth.expires })
+    await upsertAccount(
+      profile.uuid,
+      profile.email,
+      { refresh: auth.refresh, access: auth.access, expires: auth.expires },
+      profile.subscription,
+    )
   })
 }
 
